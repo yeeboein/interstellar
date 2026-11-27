@@ -106,4 +106,4 @@ python3 -m unittest discover -s . -p 'test_*.py' -t . -v
 
 ## License
 
-MIT © Yeeboein
+MIT © Yeeboein and https://yeeboein.com
