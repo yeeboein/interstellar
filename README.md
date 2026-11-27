@@ -86,4 +86,4 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-MIT © Yeeboein
+MIT © Yeeboein and https://yeeboein.com
