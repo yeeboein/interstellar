@@ -12,7 +12,20 @@ figure out which binary to run, make a menu shortcut". Paste a link, click **Ins
 | **Archives** | Open `.tar.gz`, `.gz.tar`, `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.zip` (and plain `.gz`/`.xz`/`.bz2`). Browse the contents, **Extract Here**, **Extract To…**, or **Install as App**. Drag & drop supported. |
 | **GitHub** | Paste `owner/repo` or any `github.com` link. Interstellar lists the releases and **automatically recommends the right file for your CPU and distro** (★), skipping Windows/macOS builds and checksum files. |
 | **Website** | Paste a direct download link *or* a download page – Interstellar scans the page for installable files (AppImage, .deb, .rpm, tarballs, …) and ranks them. |
-| **Installed** | Everything you installed with Interstellar: **Open**, show files, or **Uninstall** cleanly. |
+| **Installed** | Everything you installed with Interstellar: **Open**, show files, **Update** or **Uninstall** cleanly. |
+| **Update Apps** | Checks your GitHub apps for new releases (automatically, too) and updates them one by one or all at once. |
+| **Settings** | **Update Interstellar** itself, toggle automatic checks and the right-click menu option, or **Uninstall Interstellar**. |
+
+### Right-click "Install with Interstellar"
+
+After installing, right-click any `.tar.gz`, `.zip`, AppImage, `.deb` or `.rpm` in your file manager
+and choose **Install with Interstellar**. Supported natively in GNOME Files (Nautilus*), Nemo,
+Caja, Dolphin and Thunar, and in the **Open With** list of every other file manager.
+
+\* GNOME Files needs the `nautilus-python` extension package (`sudo apt install python3-nautilus`
+on Ubuntu/Debian, `sudo dnf install nautilus-python` on Fedora). Without it the option is under
+**Scripts → Install with Interstellar** and **Open With**. Restart the file manager after installing
+(`nautilus -q`).
 
 ### Supported app formats
 
@@ -39,7 +52,12 @@ cd interstellar && ./install.sh
 ```
 
 Then launch **Interstellar** from your app menu, or run `interstellar`.
-Use `sudo ./install.sh --system` to install for all users. Remove it with `./uninstall.sh`.
+Use `sudo ./install.sh --system` to install for all users.
+
+**Updating:** open **Settings → Update Interstellar** (Interstellar also tells you when an update is out).
+
+**Uninstalling:** open **Settings → Uninstall Interstellar…** – you can choose to also remove every
+app you installed with it. Or run `./uninstall.sh` from the source folder.
 
 **Requirements:** Python 3.9+ with GTK 3 bindings. The installer offers to add them if missing:
 
@@ -57,6 +75,8 @@ You can also run it straight from the source folder without installing: `./bin/i
 interstellar ~/Downloads/something.gz.tar        # open an archive
 interstellar https://github.com/owner/repo       # jump to its releases
 interstellar https://example.com/download        # scan a download page
+interstellar --install ~/Downloads/app.tar.gz    # install straight away
+interstellar --updates                           # open the Update Apps page
 ```
 
 After installing, Interstellar also shows up in your file manager's **Open With** menu for archives,
@@ -81,7 +101,7 @@ AppImages, `.deb` and `.rpm` files.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s . -p 'test_*.py' -t . -v
 ```
 
 ## License

@@ -2,19 +2,39 @@
 
 from __future__ import annotations
 
+import os
 import sys
+
+USAGE = """Usage: interstellar [OPTION] [FILE | URL | owner/repo]
+
+Open archives (.tar.gz, .gz.tar, .zip, …) and install Linux apps from
+GitHub or any website with a graphical interface.
+
+  --install FILE   install FILE right away (used by "Install with Interstellar")
+  --updates        open the app updates page
+  --settings       open settings (update or uninstall Interstellar)
+  --integrate      add "Install with Interstellar" to file manager menus
+  --unintegrate    remove those menu entries
+  -V, --version    print the version
+"""
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
-    if len(argv) > 1 and argv[1] in ("-h", "--help"):
-        print("Usage: interstellar [FILE | URL | owner/repo]\n\n"
-              "Open archives (.tar.gz, .gz.tar, .zip, …) and install Linux apps from\n"
-              "GitHub or any website with a graphical interface.")
+    args = argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(USAGE)
         return 0
-    if len(argv) > 1 and argv[1] in ("-V", "--version"):
+    if args and args[0] in ("-V", "--version"):
         from interstellar import __version__
         print(f"Interstellar {__version__}")
+        return 0
+    if args and args[0] in ("--integrate", "--unintegrate"):
+        from interstellar import integration, selfupdate
+        if args[0] == "--integrate":
+            integration.install(selfupdate.launcher_path(), print)
+        else:
+            integration.remove(print)
         return 0
     try:
         import gi
@@ -42,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
             if self.window is None:
                 self.window = MainWindow(self)
                 self.window.show_all()
+                self.window.after_show()
             self.window.present()
             return self.window
 
@@ -50,14 +71,19 @@ def main(argv: list[str] | None = None) -> int:
 
         def do_command_line(self, command_line):
             args = command_line.get_arguments()[1:]
-            win = self._win()
             cwd = command_line.get_cwd() or "."
+            win = self._win()
+            install = False
+            if args and args[0] == "--install":
+                install, args = True, args[1:]
+            elif args and args[0] in ("--updates", "--settings"):
+                win.show_page(args[0][2:])
+                return 0
             for arg in args[:1]:
-                import os
                 if not arg.startswith(("http://", "https://", "file://")) and os.path.exists(
                         os.path.join(cwd, arg)):
                     arg = os.path.abspath(os.path.join(cwd, arg))
-                win.open_target(arg)
+                win.open_target(arg, install=install)
             return 0
 
     import signal

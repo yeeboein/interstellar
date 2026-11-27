@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Callable, Optional
@@ -11,25 +12,18 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from interstellar import APP_NAME, __author__, __version__, archive, installer, net, paths  # noqa: E402
+from interstellar import (APP_NAME, __author__, __version__, archive, installer,  # noqa: E402
+                          integration, net, paths, selfupdate, updates)
+from interstellar.ui.style import CSS  # noqa: E402
 
-CSS = b"""
-.hero-title { font-size: 20px; font-weight: bold; }
-.hero-sub { opacity: 0.7; }
-.app-row-title { font-weight: bold; }
-.big-icon { opacity: 0.55; }
-.log-view { font-family: monospace; font-size: 11px; }
-.star { color: #e5a50a; }
-"""
+KNOWN_ERRORS = (net.NetError, installer.InstallError, archive.ArchiveError, net.Cancelled,
+                selfupdate.SelfUpdateError)
 
-KIND_ICONS = {
-    "AppImage": "application-x-executable", "Debian package": "package-x-generic",
-    "RPM package": "package-x-generic", "Flatpak": "package-x-generic", "Snap": "package-x-generic",
-    "Tar archive": "package-x-generic", "Zip archive": "package-x-generic",
-    "Installer script": "text-x-script", "File": "text-x-generic",
-}
+
+# =========================================================================== helpers
 
 
 def _once(fn: Callable, arg) -> bool:
@@ -44,8 +38,7 @@ def in_background(work: Callable, done: Callable = None, error: Callable = None)
         try:
             result = work()
         except BaseException as exc:  # noqa: BLE001 - reported to the user
-            if not isinstance(exc, (net.NetError, installer.InstallError, archive.ArchiveError,
-                                    net.Cancelled)):
+            if not isinstance(exc, KNOWN_ERRORS):
                 traceback.print_exc()
             if error:
                 GLib.idle_add(_once, error, exc)
@@ -56,101 +49,216 @@ def in_background(work: Callable, done: Callable = None, error: Callable = None)
     threading.Thread(target=runner, daemon=True).start()
 
 
-def _label(text: str, css: Optional[str] = None, xalign: float = 0.0, wrap: bool = False) -> Gtk.Label:
+def icon(*names: str) -> str:
+    theme = Gtk.IconTheme.get_default()
+    for n in names:
+        if theme.has_icon(n):
+            return n
+    return names[-1]
+
+
+def label(text: str = "", *css: str, xalign: float = 0.0, wrap: bool = False,
+          ellipsize: bool = False) -> Gtk.Label:
     lbl = Gtk.Label(label=text, xalign=xalign)
     lbl.set_line_wrap(wrap)
-    if css:
-        lbl.get_style_context().add_class(css)
+    if wrap:
+        lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if ellipsize:
+        lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+    for c in css:
+        lbl.get_style_context().add_class(c)
     return lbl
 
 
-def _icon_button(icon: str, label: str, css: Optional[str] = None) -> Gtk.Button:
+def button(text: str, icon_name: Optional[str] = None, *css: str) -> Gtk.Button:
     btn = Gtk.Button()
-    box = Gtk.Box(spacing=6)
-    box.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON), False, False, 0)
-    box.pack_start(Gtk.Label(label=label), False, False, 0)
+    box = Gtk.Box(spacing=7, halign=Gtk.Align.CENTER)
+    if icon_name:
+        box.pack_start(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON), False, False, 0)
+    btn.text_label = Gtk.Label(label=text)
+    box.pack_start(btn.text_label, False, False, 0)
     btn.add(box)
-    if css:
-        btn.get_style_context().add_class(css)
+    for c in css:
+        btn.get_style_context().add_class(c)
     return btn
 
 
+def css_box(orientation=Gtk.Orientation.VERTICAL, spacing=0, *css: str, **kw) -> Gtk.Box:
+    box = Gtk.Box(orientation=orientation, spacing=spacing, **kw)
+    for c in css:
+        box.get_style_context().add_class(c)
+    return box
+
+
+def pill(text: str, kind: str = "") -> Gtk.Label:
+    lbl = label(text, "pill", *([kind] if kind else []))
+    lbl.set_valign(Gtk.Align.CENTER)
+    return lbl
+
+
+def _logo_file() -> Optional[Path]:
+    cand = Path(__file__).resolve().parent.parent.parent / "data" / "interstellar.svg"
+    return cand if cand.is_file() else None
+
+
+def logo_pixbuf(size: int) -> Optional[GdkPixbuf.Pixbuf]:
+    f = _logo_file()
+    if f:
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_size(str(f), size, size)
+        except GLib.Error:
+            pass
+    try:
+        return Gtk.IconTheme.get_default().load_icon("interstellar", size, 0)
+    except GLib.Error:
+        return None
+
+
+def logo_image(size: int) -> Gtk.Image:
+    pb = logo_pixbuf(size)
+    if pb:
+        return Gtk.Image.new_from_pixbuf(pb)
+    img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+    img.set_pixel_size(size)
+    return img
+
+
+def app_icon_image(rec: dict, size: int = 40) -> Gtk.Image:
+    icon_path = next((f for f in rec.get("files", []) if "/icons/" in f and Path(f).exists()), None)
+    if icon_path:
+        try:
+            return Gtk.Image.new_from_pixbuf(
+                GdkPixbuf.Pixbuf.new_from_file_at_size(icon_path, size, size))
+        except GLib.Error:
+            pass
+    img = Gtk.Image.new_from_icon_name(icon("application-x-executable"), Gtk.IconSize.DIALOG)
+    img.set_pixel_size(size)
+    return img
+
+
+KIND_ICONS = {
+    "AppImage": ("application-x-executable-symbolic", "application-x-executable"),
+    "Installer script": ("utilities-terminal-symbolic", "text-x-script"),
+    "File": ("text-x-generic-symbolic", "text-x-generic"),
+}
+PACKAGE_ICON = ("package-x-generic-symbolic", "package-x-generic")
+
+
+def kind_badge(kind: str, size: int = 22) -> Gtk.Widget:
+    box = css_box(Gtk.Orientation.VERTICAL, 0, "kind-badge", valign=Gtk.Align.CENTER)
+    img = Gtk.Image.new_from_icon_name(icon(*KIND_ICONS.get(kind, PACKAGE_ICON)),
+                                       Gtk.IconSize.LARGE_TOOLBAR)
+    img.set_pixel_size(size)
+    box.pack_start(img, False, False, 0)
+    return box
+
+
+def scrolled(child: Gtk.Widget, card: bool = False) -> Gtk.ScrolledWindow:
+    sc = Gtk.ScrolledWindow(vexpand=True)
+    sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    if card:
+        sc.get_style_context().add_class("card-scroll")
+    sc.add(child)
+    return sc
+
+
+def ago(ts: float) -> str:
+    if not ts:
+        return "never"
+    mins = int((time.time() - ts) / 60)
+    if mins < 1:
+        return "just now"
+    if mins < 60:
+        return f"{mins} min ago"
+    if mins < 60 * 24:
+        return f"{mins // 60} h ago"
+    return f"{mins // (60 * 24)} days ago"
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
 # =========================================================================== asset list
+
+
+class AssetRow(Gtk.ListBoxRow):
+    def __init__(self, asset: net.Asset):
+        super().__init__()
+        self.asset = asset
+        box = Gtk.Box(spacing=14)
+        box.set_border_width(12)
+        box.pack_start(kind_badge(asset.kind), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        text.pack_start(label(asset.name, "row-title", ellipsize=True), False, False, 0)
+        sub = asset.kind + (f"  ·  {archive.human_size(asset.size)}" if asset.size else "")
+        text.pack_start(label(sub, "row-sub"), False, False, 0)
+        box.pack_start(text, True, True, 0)
+        if asset.recommended:
+            box.pack_end(pill("★ Best match", "best"), False, False, 0)
+        elif asset.score < 0 and not asset.name.startswith("Source code"):
+            box.pack_end(pill("Other system", "warn"), False, False, 0)
+            self.get_style_context().add_class("other-system")
+        self.add(box)
 
 
 class AssetPanel(Gtk.Box):
     """A list of downloadable files with Install / Download buttons."""
 
     def __init__(self, window: "MainWindow"):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.win = window
-        self.assets: list[net.Asset] = []
         self.meta: dict = {}
-        # columns: star, icon, name, kind, size, index
-        self.store = Gtk.ListStore(str, str, str, str, str, int)
-        self.view = Gtk.TreeView(model=self.store)
-        self.view.set_headers_visible(True)
-        self.view.connect("row-activated", lambda *_: self._install())
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.get_style_context().add_class("cards")
+        self.list.connect("row-activated", lambda *_: self._install())
+        self.list.connect("row-selected", lambda *_: self.update_buttons())
+        self.placeholder = label("", "dim", xalign=0.5, wrap=True)
+        self.placeholder.set_justify(Gtk.Justification.CENTER)
+        self.placeholder.set_margin_top(40)
+        self.placeholder.show()
+        self.list.set_placeholder(self.placeholder)
+        self.pack_start(scrolled(self.list), True, True, 0)
 
-        star = Gtk.CellRendererText()
-        col = Gtk.TreeViewColumn("", star, text=0)
-        col.set_min_width(28)
-        self.view.append_column(col)
-
-        col = Gtk.TreeViewColumn("File")
-        icon_r = Gtk.CellRendererPixbuf()
-        name_r = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.MIDDLE)
-        col.pack_start(icon_r, False)
-        col.pack_start(name_r, True)
-        col.add_attribute(icon_r, "icon-name", 1)
-        col.add_attribute(name_r, "text", 2)
-        col.set_expand(True)
-        self.view.append_column(col)
-        self.view.append_column(Gtk.TreeViewColumn("Type", Gtk.CellRendererText(), text=3))
-        self.view.append_column(Gtk.TreeViewColumn("Size", Gtk.CellRendererText(xalign=1), text=4))
-
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_vexpand(True)
-        scroller.set_shadow_type(Gtk.ShadowType.IN)
-        scroller.add(self.view)
-        self.pack_start(scroller, True, True, 0)
-
-        self.hint = _label("", "hero-sub", wrap=True)
-        bar = Gtk.Box(spacing=8)
+        bar = Gtk.Box(spacing=10)
+        self.hint = label("", "dim", wrap=True)
         bar.pack_start(self.hint, True, True, 0)
-        self.download_btn = _icon_button("document-save-symbolic", "Download Only")
+        self.download_btn = button("Download Only", icon("folder-download-symbolic", "document-save-symbolic"))
         self.download_btn.connect("clicked", lambda *_: self._download())
-        self.install_btn = _icon_button("system-software-install-symbolic", "Install",
-                                        "suggested-action")
+        self.install_btn = button("Install", icon("system-software-install-symbolic", "list-add-symbolic"), "primary")
         self.install_btn.connect("clicked", lambda *_: self._install())
         bar.pack_end(self.install_btn, False, False, 0)
         bar.pack_end(self.download_btn, False, False, 0)
         self.pack_start(bar, False, False, 0)
-        self.view.get_selection().connect("changed", lambda *_: self._update_buttons())
-        self._update_buttons()
+        self.update_buttons()
+
+    def set_placeholder(self, text: str) -> None:
+        self.placeholder.set_text(text)
 
     def set_assets(self, assets: list[net.Asset], meta: dict) -> None:
-        self.assets, self.meta = assets, meta
-        self.store.clear()
-        for i, a in enumerate(assets):
-            self.store.append(["★" if a.recommended else "", KIND_ICONS.get(a.kind, "text-x-generic"),
-                               a.name, a.kind, archive.human_size(a.size) if a.size else "", i])
-        if assets:
-            self.view.get_selection().select_path(Gtk.TreePath.new_first())
+        self.meta = meta
+        for child in self.list.get_children():
+            self.list.remove(child)
+        for a in assets:
+            self.list.add(AssetRow(a))
+        self.list.show_all()
+        first = self.list.get_row_at_index(0)
+        if first:
+            self.list.select_row(first)
         rec = next((a for a in assets if a.recommended), None)
         if rec:
-            self.hint.set_text(f"★ {rec.name} looks like the best match for your computer.")
+            self.hint.set_text(f"★ {rec.name} is the best match for your computer.")
         elif assets:
             self.hint.set_text("No obvious match for your system – pick a file.")
         else:
             self.hint.set_text("")
-        self._update_buttons()
+        self.update_buttons()
 
     def selected(self) -> Optional[net.Asset]:
-        model, it = self.view.get_selection().get_selected()
-        return self.assets[model[it][5]] if it else None
+        row = self.list.get_selected_row()
+        return row.asset if row else None
 
-    def _update_buttons(self) -> None:
+    def update_buttons(self) -> None:
         ok = self.selected() is not None and not self.win.busy
         self.install_btn.set_sensitive(ok)
         self.download_btn.set_sensitive(ok)
@@ -168,250 +276,490 @@ class AssetPanel(Gtk.Box):
 
 # =========================================================================== main window
 
+PAGES = [
+    # id, title, icons, sidebar section heading
+    ("open", "Open File", ("document-open-symbolic",), "INSTALL"),
+    ("github", "GitHub", ("system-software-install-symbolic", "emblem-downloads-symbolic"), None),
+    ("web", "Website", ("web-browser-symbolic", "network-workgroup-symbolic"), None),
+    ("installed", "Installed", ("view-app-grid-symbolic", "view-grid-symbolic", "view-list-symbolic"), "LIBRARY"),
+    ("updates", "Update Apps", ("software-update-available-symbolic", "view-refresh-symbolic"), None),
+    ("settings", "Settings", ("emblem-system-symbolic", "preferences-system-symbolic"), "INTERSTELLAR"),
+]
+SUBTITLES = {
+    "open": "Install apps and open archives", "github": "Install from GitHub releases",
+    "web": "Install from any website", "installed": "Your apps", "updates": "Keep your apps fresh",
+    "settings": "Update or uninstall Interstellar",
+}
+
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application):
         super().__init__(application=app, title=APP_NAME)
-        self.set_default_size(900, 640)
+        self.set_default_size(1060, 720)
         self.set_icon_name("interstellar")
+        pb = logo_pixbuf(128)
+        if pb:
+            self.set_icon(pb)
+        self.get_style_context().add_class("interstellar")
         self.busy = False
         self.cancel_event: Optional[threading.Event] = None
         self.current_archive: Optional[Path] = None
+        self.available_updates: list[updates.Update] = []
+        self.self_update_info: Optional[dict] = None
+        self._toast_timer = 0
+        self._toast_cb: Optional[Callable] = None
 
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        header = Gtk.HeaderBar(show_close_button=True)
-        switcher = Gtk.StackSwitcher(stack=self.stack)
-        header.set_custom_title(switcher)
+        self.header = Gtk.HeaderBar(show_close_button=True)
+        self.header.set_title(APP_NAME)
         menu_btn = Gtk.MenuButton()
         menu_btn.add(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
         menu = Gtk.Menu()
-        for text, cb in (("Open Downloads Folder", lambda *_: self._open_folder(paths.user_downloads())),
-                         ("Open Apps Folder", lambda *_: self._open_folder(paths.apps_dir())),
-                         ("About Interstellar", lambda *_: self._about())):
-            item = Gtk.MenuItem(label=text)
-            item.connect("activate", cb)
+        for text, cb in (("Update Apps…", lambda *_: self.show_page("updates")),
+                         ("Update Interstellar…", lambda *_: (self.show_page("settings"), self.check_self_update())),
+                         ("Settings", lambda *_: self.show_page("settings")),
+                         (None, None),
+                         ("Open Downloads Folder", lambda *_: self.open_folder(paths.user_downloads())),
+                         ("Open Apps Folder", lambda *_: self.open_folder(paths.apps_dir())),
+                         (None, None),
+                         ("About Interstellar", lambda *_: self.about())):
+            item = Gtk.SeparatorMenuItem() if text is None else Gtk.MenuItem(label=text)
+            if cb:
+                item.connect("activate", cb)
             menu.append(item)
         menu.show_all()
         menu_btn.set_popup(menu)
-        header.pack_end(menu_btn)
-        self.set_titlebar(header)
+        self.header.pack_end(menu_btn)
+        self.set_titlebar(self.header)
 
-        self.stack.add_titled(self._build_archive_page(), "archive", "Archives")
-        self.stack.add_titled(self._build_github_page(), "github", "GitHub")
-        self.stack.add_titled(self._build_web_page(), "web", "Website")
-        self.stack.add_titled(self._build_installed_page(), "installed", "Installed")
-        self.stack.connect("notify::visible-child-name", self._on_page_changed)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=160)
+        builders = {"open": self._build_open_page, "github": self._build_github_page,
+                    "web": self._build_web_page, "installed": self._build_installed_page,
+                    "updates": self._build_updates_page, "settings": self._build_settings_page}
+        for pid, *_ in PAGES:
+            self.stack.add_named(builders[pid](), pid)
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        outer.pack_start(self.stack, True, True, 0)
-        outer.pack_start(self._build_status_area(), False, False, 0)
-        self.add(outer)
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        main.pack_start(self.stack, True, True, 0)
+        main.pack_start(self._build_log(), False, False, 0)
+        main.pack_start(self._build_statusbar(), False, False, 0)
+        body = Gtk.Box()
+        body.pack_start(self._build_sidebar(), False, False, 0)
+        body.pack_start(main, True, True, 0)
+        overlay = Gtk.Overlay()
+        overlay.add(body)
+        overlay.add_overlay(self._build_toast())
+        self.add(overlay)
 
-        # Drag & drop anywhere: archives open, other files install.
         self.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
         self.drag_dest_add_uri_targets()
         self.connect("drag-data-received", self._on_drop)
+        self.connect("drag-motion", self._on_drag_motion)
+        self.connect("drag-leave", lambda *_: self.dropzone.get_style_context().remove_class("drag-over"))
+        self.show_page("open")
 
-    # ------------------------------------------------------------------ pages
+    # ================================================================== layout pieces
 
-    def _page(self) -> Gtk.Box:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_border_width(18)
-        return box
+    def _build_sidebar(self) -> Gtk.Widget:
+        side = css_box(Gtk.Orientation.VERTICAL, 0, "sidebar")
+        side.set_size_request(236, -1)
+        brand = Gtk.Box(spacing=12)
+        brand.set_margin_top(22)
+        brand.set_margin_bottom(10)
+        brand.set_margin_start(22)
+        brand.pack_start(logo_image(46), False, False, 0)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        names.pack_start(label(APP_NAME, "brand-name"), False, False, 0)
+        names.pack_start(label(f"by {__author__}", "brand-by"), False, False, 0)
+        brand.pack_start(names, False, False, 0)
+        side.pack_start(brand, False, False, 0)
 
-    def _hero(self, icon: str, title: str, subtitle: str) -> Gtk.Box:
-        box = Gtk.Box(spacing=14)
-        img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
-        box.pack_start(img, False, False, 0)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        text.pack_start(_label(title, "hero-title"), False, False, 0)
-        text.pack_start(_label(subtitle, "hero-sub", wrap=True), False, False, 0)
-        box.pack_start(text, True, True, 0)
-        return box
+        self.nav_rows: dict[str, Gtk.ListBoxRow] = {}
+        self.nav_lists: list[Gtk.ListBox] = []
+        current: Optional[Gtk.ListBox] = None
+        for pid, title, icons, section in PAGES:
+            if section:
+                side.pack_start(label(section, "section"), False, False, 0)
+                current = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+                current.connect("row-activated", lambda _l, row: self.show_page(row.page_id))
+                self.nav_lists.append(current)
+                side.pack_start(current, False, False, 0)
+            row = Gtk.ListBoxRow()
+            row.page_id = pid
+            box = Gtk.Box(spacing=12)
+            box.pack_start(Gtk.Image.new_from_icon_name(icon(*icons), Gtk.IconSize.MENU), False, False, 0)
+            box.pack_start(label(title), True, True, 0)
+            if pid == "updates":
+                self.update_badge = label("0", "badge", xalign=0.5)
+                self.update_badge.set_valign(Gtk.Align.CENTER)
+                self.update_badge.set_no_show_all(True)
+                box.pack_end(self.update_badge, False, False, 0)
+            row.add(box)
+            current.add(row)
+            self.nav_rows[pid] = row
 
-    def _build_archive_page(self) -> Gtk.Widget:
-        page = self._page()
-        self.archive_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        side.pack_start(Gtk.Box(), True, True, 0)
+        foot = label(f"Version {__version__}", "sidebar-footer")
+        foot.set_margin_start(26)
+        foot.set_margin_bottom(16)
+        side.pack_start(foot, False, False, 0)
+        return side
 
-        empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
-        img = Gtk.Image.new_from_icon_name("package-x-generic", Gtk.IconSize.DIALOG)
-        img.set_pixel_size(128)
-        img.get_style_context().add_class("big-icon")
-        empty.pack_start(img, False, False, 0)
-        empty.pack_start(_label("Open an archive", "hero-title", 0.5), False, False, 0)
-        empty.pack_start(_label(".tar.gz  .gz.tar  .tgz  .tar.xz  .tar.bz2  .tar.zst  .zip\n"
-                                "Click Open or drag a file onto this window.", "hero-sub", 0.5),
-                         False, False, 0)
-        open_btn = _icon_button("document-open-symbolic", "Open Archive…", "suggested-action")
-        open_btn.set_halign(Gtk.Align.CENTER)
-        open_btn.connect("clicked", lambda *_: self._choose_archive())
-        empty.pack_start(open_btn, False, False, 6)
-        self.archive_stack.add_named(empty, "empty")
+    def _page(self, title: str, subtitle: str, icon_names: tuple[str, ...]) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        page.set_border_width(24)
+        hero = css_box(Gtk.Orientation.HORIZONTAL, 18, "hero")
+        img = Gtk.Image.new_from_icon_name(icon(*icon_names), Gtk.IconSize.DIALOG)
+        img.set_pixel_size(40)
+        hero.pack_start(img, False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        text.pack_start(label(title, "hero-title"), False, False, 0)
+        text.pack_start(label(subtitle, "hero-sub", wrap=True), False, False, 0)
+        hero.pack_start(text, True, True, 0)
+        page.pack_start(hero, False, False, 0)
+        return page
 
-        loaded = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        top = Gtk.Box(spacing=12)
-        top.pack_start(Gtk.Image.new_from_icon_name("package-x-generic", Gtk.IconSize.DIALOG),
-                       False, False, 0)
-        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
-        self.archive_title = _label("", "hero-title")
-        self.archive_title.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-        self.archive_sub = _label("", "hero-sub")
+    def _build_log(self) -> Gtk.Widget:
+        self.log_buffer = Gtk.TextBuffer()
+        self.log_view = Gtk.TextView(buffer=self.log_buffer, editable=False, cursor_visible=False,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.log_view.get_style_context().add_class("log-view")
+        self.log_view.set_border_width(10)
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(150)
+        sc.add(self.log_view)
+        box = css_box(Gtk.Orientation.VERTICAL, 0, "log-box")
+        box.pack_start(sc, True, True, 0)
+        self.log_revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        self.log_revealer.add(box)
+        return self.log_revealer
+
+    def _build_statusbar(self) -> Gtk.Widget:
+        bar = css_box(Gtk.Orientation.HORIZONTAL, 12, "statusbar")
+        self.spinner = Gtk.Spinner()
+        self.status = label("Ready")
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, show_text=True)
+        self.progress.set_size_request(260, -1)
+        self.progress.set_no_show_all(True)
+        self.cancel_btn = button("Cancel")
+        self.cancel_btn.connect("clicked", lambda *_: self.cancel_event and self.cancel_event.set())
+        self.cancel_btn.set_no_show_all(True)
+        self.log_toggle = Gtk.ToggleButton()
+        self.log_toggle.add(Gtk.Label(label="Details"))
+        self.log_toggle.connect("toggled", lambda b: self.log_revealer.set_reveal_child(b.get_active()))
+        bar.pack_start(self.spinner, False, False, 0)
+        bar.pack_start(self.status, True, True, 0)
+        bar.pack_end(self.log_toggle, False, False, 0)
+        bar.pack_end(self.cancel_btn, False, False, 0)
+        bar.pack_end(self.progress, False, False, 0)
+        return bar
+
+    def _build_toast(self) -> Gtk.Widget:
+        self.toast_revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+                                           halign=Gtk.Align.CENTER, valign=Gtk.Align.START)
+        self.toast_revealer.set_margin_top(14)
+        self.toast_revealer.set_margin_start(236)  # centre over the content, not the sidebar
+        box = css_box(Gtk.Orientation.HORIZONTAL, 12, "toast")
+        self.toast_label = label("")
+        self.toast_action = button("", None, "primary")
+        self.toast_action.set_no_show_all(True)
+        self.toast_action.connect("clicked", self._on_toast_action)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        close.get_style_context().add_class("flat-icon")
+        close.connect("clicked", lambda *_: self.toast_revealer.set_reveal_child(False))
+        box.pack_start(self.toast_label, False, False, 0)
+        box.pack_start(self.toast_action, False, False, 0)
+        box.pack_start(close, False, False, 0)
+        self.toast_revealer.add(box)
+        return self.toast_revealer
+
+    # ================================================================== pages
+
+    def _build_open_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.set_border_width(24)
+        self.open_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                    transition_duration=200)
+
+        zone_event = Gtk.EventBox()
+        zone_event.connect("button-release-event", lambda *_: self.choose_file())
+        zone = css_box(Gtk.Orientation.VERTICAL, 14, "dropzone")
+        self.dropzone = zone
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER,
+                        halign=Gtk.Align.CENTER, vexpand=True)
+        inner.pack_start(logo_image(120), False, False, 0)
+        inner.pack_start(label("Drop an app or archive here", "drop-title", xalign=0.5), False, False, 0)
+        sub = label("Install apps from .tar.gz, AppImage, .deb or .rpm files – or open\n"
+                    "any archive to look inside and extract it.", "dim", xalign=0.5)
+        sub.set_justify(Gtk.Justification.CENTER)
+        inner.pack_start(sub, False, False, 0)
+        pills = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        for p in (".tar.gz", ".gz.tar", ".tar.xz", ".zip", "AppImage", ".deb", ".rpm", "Flatpak"):
+            pills.pack_start(pill(p), False, False, 0)
+        inner.pack_start(pills, False, False, 4)
+        browse = button("Choose File…", "document-open-symbolic", "primary")
+        browse.set_halign(Gtk.Align.CENTER)
+        browse.connect("clicked", lambda *_: self.choose_file())
+        inner.pack_start(browse, False, False, 8)
+        inner.pack_start(label("Tip: right-click a file in your file manager and choose "
+                               "“Install with Interstellar”.", "faint", xalign=0.5), False, False, 0)
+        zone.pack_start(inner, True, True, 0)
+        zone_event.add(zone)
+        self.open_stack.add_named(zone_event, "empty")
+
+        loaded = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        head = css_box(Gtk.Orientation.HORIZONTAL, 16, "card")
+        head.pack_start(kind_badge("Tar archive", 34), False, False, 0)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        self.archive_title = label("", "big-title", ellipsize=True)
+        self.archive_sub = label("", "dim")
         info.pack_start(self.archive_title, False, False, 0)
         info.pack_start(self.archive_sub, False, False, 0)
-        top.pack_start(info, True, True, 0)
-        other = Gtk.Button.new_from_icon_name("document-open-symbolic", Gtk.IconSize.BUTTON)
-        other.set_tooltip_text("Open another archive")
-        other.set_valign(Gtk.Align.CENTER)
-        other.connect("clicked", lambda *_: self._choose_archive())
-        top.pack_end(other, False, False, 0)
-        loaded.pack_start(top, False, False, 0)
+        head.pack_start(info, True, True, 0)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        close.get_style_context().add_class("flat-icon")
+        close.set_valign(Gtk.Align.START)
+        close.set_tooltip_text("Close this archive")
+        close.connect("clicked", lambda *_: self.open_stack.set_visible_child_name("empty"))
+        head.pack_end(close, False, False, 0)
+        loaded.pack_start(head, False, False, 0)
 
-        # columns: icon, name, size
+        actions = Gtk.Box(spacing=10)
+        self.install_archive_btn = button("Install as App", icon("system-software-install-symbolic", "list-add-symbolic"), "primary")
+        self.install_archive_btn.set_tooltip_text("Install the program inside and add it to your app menu")
+        self.install_archive_btn.connect("clicked", lambda *_: self.install_local(self.current_archive))
+        self.extract_here_btn = button("Extract Here", "folder-symbolic")
+        self.extract_here_btn.connect("clicked", lambda *_: self.extract(None))
+        self.extract_to_btn = button("Extract To…", "folder-open-symbolic")
+        self.extract_to_btn.connect("clicked", lambda *_: self.extract_to())
+        for w in (self.install_archive_btn, self.extract_here_btn, self.extract_to_btn):
+            actions.pack_start(w, False, False, 0)
+        loaded.pack_start(actions, False, False, 0)
+
         self.tree_store = Gtk.TreeStore(str, str, str)
         tree = Gtk.TreeView(model=self.tree_store)
-        col = Gtk.TreeViewColumn("Name")
+        col = Gtk.TreeViewColumn("Contents")
         ir, tr = Gtk.CellRendererPixbuf(), Gtk.CellRendererText()
+        tr.set_padding(4, 5)
         col.pack_start(ir, False)
         col.pack_start(tr, True)
         col.add_attribute(ir, "icon-name", 0)
         col.add_attribute(tr, "text", 1)
         col.set_expand(True)
         tree.append_column(col)
-        tree.append_column(Gtk.TreeViewColumn("Size", Gtk.CellRendererText(xalign=1), text=2))
+        size_r = Gtk.CellRendererText(xalign=1)
+        size_r.set_padding(12, 5)
+        tree.append_column(Gtk.TreeViewColumn("Size", size_r, text=2))
         self.archive_tree = tree
-        sc = Gtk.ScrolledWindow(vexpand=True)
-        sc.set_shadow_type(Gtk.ShadowType.IN)
-        sc.add(tree)
-        loaded.pack_start(sc, True, True, 0)
-
-        bar = Gtk.Box(spacing=8)
-        self.extract_here_btn = _icon_button("folder-symbolic", "Extract Here")
-        self.extract_here_btn.connect("clicked", lambda *_: self._extract(None))
-        self.extract_to_btn = _icon_button("folder-open-symbolic", "Extract To…")
-        self.extract_to_btn.connect("clicked", lambda *_: self._extract_to())
-        self.install_archive_btn = _icon_button("system-software-install-symbolic",
-                                                "Install as App", "suggested-action")
-        self.install_archive_btn.set_tooltip_text(
-            "Copy the program into ~/.local/opt and add it to your app menu")
-        self.install_archive_btn.connect("clicked", lambda *_: self._install_local(self.current_archive))
-        bar.pack_start(self.extract_here_btn, False, False, 0)
-        bar.pack_start(self.extract_to_btn, False, False, 0)
-        bar.pack_end(self.install_archive_btn, False, False, 0)
-        loaded.pack_start(bar, False, False, 0)
-        self.archive_stack.add_named(loaded, "loaded")
-
-        page.pack_start(self.archive_stack, True, True, 0)
+        loaded.pack_start(scrolled(tree, card=True), True, True, 0)
+        self.open_stack.add_named(loaded, "loaded")
+        page.pack_start(self.open_stack, True, True, 0)
         return page
 
     def _build_github_page(self) -> Gtk.Widget:
-        page = self._page()
-        page.pack_start(self._hero("system-software-install", "Install from GitHub",
-                                   "Paste a repository (owner/name or its link). Interstellar "
-                                   "finds the latest release and picks the right file for your "
-                                   "computer."), False, False, 0)
-        row = Gtk.Box(spacing=8)
-        self.gh_entry = Gtk.Entry(placeholder_text="e.g. obsidianmd/obsidian-releases  or  https://github.com/owner/repo")
+        page = self._page("Install from GitHub",
+                          "Paste a repository – Interstellar finds the latest release and picks "
+                          "the right file for your computer.",
+                          ("system-software-install-symbolic", "emblem-downloads-symbolic"))
+        row = Gtk.Box(spacing=10)
+        self.gh_entry = Gtk.Entry(placeholder_text="owner/repo  or  https://github.com/owner/repo",
+                                  hexpand=True)
         self.gh_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         self.gh_entry.connect("activate", lambda *_: self.github_search())
-        self.gh_btn = Gtk.Button(label="Find Releases")
-        self.gh_btn.get_style_context().add_class("suggested-action")
+        self.gh_btn = button("Find Releases", "system-search-symbolic", "primary")
         self.gh_btn.connect("clicked", lambda *_: self.github_search())
         row.pack_start(self.gh_entry, True, True, 0)
         row.pack_start(self.gh_btn, False, False, 0)
         page.pack_start(row, False, False, 0)
 
-        rel_row = Gtk.Box(spacing=8)
-        rel_row.pack_start(_label("Release:"), False, False, 0)
-        self.gh_releases = Gtk.ComboBoxText()
+        self.gh_rel_row = Gtk.Box(spacing=10)
+        self.gh_rel_row.pack_start(label("Release", "dim"), False, False, 0)
+        self.gh_releases = Gtk.ComboBoxText(hexpand=True)
         self.gh_releases.connect("changed", self._on_release_changed)
-        rel_row.pack_start(self.gh_releases, True, True, 0)
-        self.gh_rel_row = rel_row
-        page.pack_start(rel_row, False, False, 0)
+        self.gh_rel_row.pack_start(self.gh_releases, True, True, 0)
+        self.gh_rel_row.set_no_show_all(True)
+        page.pack_start(self.gh_rel_row, False, False, 0)
         self.gh_panel = AssetPanel(self)
+        self.gh_panel.set_placeholder("Search for a repository to see its downloads.\n\n"
+                                      "Try:  neovim/neovim   ·   obsidianmd/obsidian-releases")
         page.pack_start(self.gh_panel, True, True, 0)
         self.gh_data: list[net.Release] = []
         self.gh_repo: tuple[str, str] = ("", "")
         return page
 
     def _build_web_page(self) -> Gtk.Widget:
-        page = self._page()
-        page.pack_start(self._hero("web-browser", "Install from any website",
-                                   "Paste a direct download link, or the address of a download "
-                                   "page – Interstellar lists the installable files it finds."),
-                        False, False, 0)
-        row = Gtk.Box(spacing=8)
-        self.web_entry = Gtk.Entry(placeholder_text="https://example.com/download")
-        self.web_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "web-browser-symbolic")
+        page = self._page("Install from any website",
+                          "Paste a download link or a download page – Interstellar lists the "
+                          "installable files it finds.",
+                          ("web-browser-symbolic", "network-workgroup-symbolic"))
+        row = Gtk.Box(spacing=10)
+        self.web_entry = Gtk.Entry(placeholder_text="https://example.com/download", hexpand=True)
+        self.web_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY,
+                                               icon("web-browser-symbolic", "network-workgroup-symbolic"))
         self.web_entry.connect("activate", lambda *_: self.web_search())
-        self.web_btn = Gtk.Button(label="Find Downloads")
-        self.web_btn.get_style_context().add_class("suggested-action")
+        self.web_btn = button("Find Downloads", "system-search-symbolic", "primary")
         self.web_btn.connect("clicked", lambda *_: self.web_search())
         row.pack_start(self.web_entry, True, True, 0)
         row.pack_start(self.web_btn, False, False, 0)
         page.pack_start(row, False, False, 0)
         self.web_panel = AssetPanel(self)
+        self.web_panel.set_placeholder("Paste a link above to find downloads.")
         page.pack_start(self.web_panel, True, True, 0)
         return page
 
     def _build_installed_page(self) -> Gtk.Widget:
-        page = self._page()
-        page.pack_start(self._hero("view-list", "Installed apps",
-                                   "Apps installed with Interstellar. Launch or remove them here."),
-                        False, False, 0)
+        page = self._page("Installed apps", "Everything you installed with Interstellar.",
+                          ("view-app-grid-symbolic", "view-grid-symbolic", "view-list-symbolic"))
         self.installed_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        placeholder = _label("Nothing installed yet.", "hero-sub", 0.5)
-        placeholder.show()
-        self.installed_list.set_placeholder(placeholder)
-        sc = Gtk.ScrolledWindow(vexpand=True)
-        sc.set_shadow_type(Gtk.ShadowType.IN)
-        sc.add(self.installed_list)
-        page.pack_start(sc, True, True, 0)
+        self.installed_list.get_style_context().add_class("cards")
+        ph = label("Nothing installed yet.\nApps you install will show up here.", "dim", xalign=0.5)
+        ph.set_justify(Gtk.Justification.CENTER)
+        ph.set_margin_top(40)
+        ph.show()
+        self.installed_list.set_placeholder(ph)
+        page.pack_start(scrolled(self.installed_list), True, True, 0)
         return page
 
-    def _build_status_area(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_border_width(10)
-        row = Gtk.Box(spacing=10)
-        self.spinner = Gtk.Spinner()
-        self.status = _label("Ready", "hero-sub")
-        self.status.set_ellipsize(Pango.EllipsizeMode.END)
-        self.cancel_btn = Gtk.Button(label="Cancel")
-        self.cancel_btn.connect("clicked", lambda *_: self.cancel_event and self.cancel_event.set())
-        self.cancel_btn.set_no_show_all(True)
-        row.pack_start(self.spinner, False, False, 0)
-        row.pack_start(self.status, True, True, 0)
-        row.pack_end(self.cancel_btn, False, False, 0)
-        box.pack_start(row, False, False, 0)
-        self.progress = Gtk.ProgressBar()
-        self.progress.set_no_show_all(True)
-        box.pack_start(self.progress, False, False, 0)
+    def _build_updates_page(self) -> Gtk.Widget:
+        page = self._page("Update apps", "Check your apps from GitHub for new releases and update "
+                          "them in one click.",
+                          ("software-update-available-symbolic", "view-refresh-symbolic"))
+        bar = Gtk.Box(spacing=10)
+        self.updates_info = label("", "dim")
+        bar.pack_start(self.updates_info, True, True, 0)
+        self.check_updates_btn = button("Check for Updates", "view-refresh-symbolic")
+        self.check_updates_btn.connect("clicked", lambda *_: self.check_app_updates())
+        self.update_all_btn = button("Update All", icon("software-update-available-symbolic", "go-down-symbolic"), "primary")
+        self.update_all_btn.connect("clicked", lambda *_: self.apply_updates(list(self.available_updates)))
+        bar.pack_end(self.update_all_btn, False, False, 0)
+        bar.pack_end(self.check_updates_btn, False, False, 0)
+        page.pack_start(bar, False, False, 0)
+        self.updates_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.updates_list.get_style_context().add_class("cards")
+        self.updates_placeholder = label("", "dim", xalign=0.5, wrap=True)
+        self.updates_placeholder.set_justify(Gtk.Justification.CENTER)
+        self.updates_placeholder.set_margin_top(40)
+        self.updates_placeholder.show()
+        self.updates_list.set_placeholder(self.updates_placeholder)
+        page.pack_start(scrolled(self.updates_list), True, True, 0)
+        return page
 
-        self.log_buffer = Gtk.TextBuffer()
-        view = Gtk.TextView(buffer=self.log_buffer, editable=False, cursor_visible=False,
-                            wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        view.get_style_context().add_class("log-view")
-        self.log_view = view
-        sc = Gtk.ScrolledWindow()
-        sc.set_min_content_height(130)
-        sc.add(view)
-        self.log_expander = Gtk.Expander(label="Details")
-        self.log_expander.add(sc)
-        box.pack_start(self.log_expander, False, False, 0)
-        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        frame.pack_start(Gtk.Separator(), False, False, 0)
-        frame.pack_start(box, False, False, 0)
-        return frame
+    def _settings_row(self, title: str, sub: str, widget: Gtk.Widget) -> Gtk.Widget:
+        row = Gtk.Box(spacing=14)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+        text.pack_start(label(title, "row-title"), False, False, 0)
+        text.pack_start(label(sub, "row-sub", wrap=True), False, False, 0)
+        row.pack_start(text, True, True, 0)
+        widget.set_valign(Gtk.Align.CENTER)
+        row.pack_end(widget, False, False, 0)
+        return row
 
-    # ------------------------------------------------------------------ status helpers
+    def _switch(self, key: str, default: bool) -> Gtk.Switch:
+        sw = Gtk.Switch(active=bool(updates.load_state().get(key, default)))
+        sw.connect("notify::active", lambda s, _p: updates.save_state(**{key: s.get_active()}))
+        return sw
+
+    def _build_settings_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        page.set_border_width(24)
+
+        card = css_box(Gtk.Orientation.VERTICAL, 16, "card")
+        top = Gtk.Box(spacing=18)
+        top.pack_start(logo_image(76), False, False, 0)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+        info.pack_start(label(APP_NAME, "big-title"), False, False, 0)
+        commit = selfupdate.installed_commit()
+        info.pack_start(label(f"Version {__version__}" + (f"  ·  build {commit[:7]}" if commit else "")
+                              + f"  ·  by {__author__}", "dim"), False, False, 0)
+        where = selfupdate.install_root() or selfupdate.package_dir().parent
+        info.pack_start(label(f"Installed in {where}", "faint", ellipsize=True), False, False, 0)
+        top.pack_start(info, True, True, 0)
+        card.pack_start(top, False, False, 0)
+        upd_row = Gtk.Box(spacing=10)
+        self.self_update_status = label("Check whether a newer Interstellar is available.", "dim", wrap=True)
+        upd_row.pack_start(self.self_update_status, True, True, 0)
+        self.self_check_btn = button("Check for Updates", "view-refresh-symbolic")
+        self.self_check_btn.connect("clicked", lambda *_: self.check_self_update())
+        self.self_update_btn = button("Update Interstellar", icon("software-update-available-symbolic", "go-down-symbolic"), "primary")
+        self.self_update_btn.connect("clicked", lambda *_: self.apply_self_update())
+        self.self_update_btn.set_no_show_all(True)
+        upd_row.pack_end(self.self_update_btn, False, False, 0)
+        upd_row.pack_end(self.self_check_btn, False, False, 0)
+        card.pack_start(upd_row, False, False, 0)
+        page.pack_start(card, False, False, 0)
+
+        prefs = css_box(Gtk.Orientation.VERTICAL, 18, "card")
+        prefs.pack_start(label("Preferences", "card-title"), False, False, 0)
+        prefs.pack_start(self._settings_row(
+            "Check for app updates automatically",
+            "Look for new releases of your GitHub apps when Interstellar starts.",
+            self._switch("auto_check_apps", True)), False, False, 0)
+        prefs.pack_start(self._settings_row(
+            "Check for Interstellar updates automatically",
+            "Get notified when a new version of Interstellar is out.",
+            self._switch("auto_check_self", True)), False, False, 0)
+        fm = Gtk.Switch(active=integration.is_installed())
+        fm.connect("notify::active", self._on_integration_toggled)
+        prefs.pack_start(self._settings_row(
+            "“Install with Interstellar” in right-click menus",
+            "Adds the option to GNOME Files, Nemo, Caja, Dolphin, Thunar and “Open With” menus.",
+            fm), False, False, 0)
+        page.pack_start(prefs, False, False, 0)
+
+        danger = css_box(Gtk.Orientation.VERTICAL, 12, "card", "danger-card")
+        rm = button("Uninstall Interstellar…", "user-trash-symbolic", "danger")
+        rm.connect("clicked", lambda *_: self.uninstall_self())
+        danger.pack_start(self._settings_row(
+            "Uninstall Interstellar",
+            "Remove Interstellar from this computer. You choose whether to keep the apps you "
+            "installed with it.", rm), False, False, 0)
+        page.pack_start(danger, False, False, 0)
+        return scrolled(page)
+
+    # ================================================================== navigation
+
+    def show_page(self, pid: str) -> None:
+        self.stack.set_visible_child_name(pid)
+        row = self.nav_rows[pid]
+        for lst in self.nav_lists:
+            if row.get_parent() is lst:
+                lst.select_row(row)
+            else:
+                lst.unselect_all()
+        self.header.set_title(next(t for p, t, *_ in PAGES if p == pid))
+        self.header.set_subtitle(SUBTITLES.get(pid, ""))
+        if pid == "installed":
+            self.refresh_installed()
+        elif pid == "updates":
+            self.refresh_updates()
+
+    def after_show(self) -> None:
+        """Startup chores, run once the window is visible."""
+        state = updates.load_state()
+        if selfupdate.install_root() and not integration.is_installed() \
+                and not state.get("integration_off"):
+            try:
+                integration.install(selfupdate.launcher_path())
+            except OSError as e:
+                self.log(f"Could not add right-click menu entries: {e}")
+        if state.get("auto_check_apps", True) and updates.updatable(installer.load_registry()) \
+                and updates.due("last_check", 12):
+            GLib.timeout_add_seconds(2, lambda: (self.check_app_updates(quiet=True), False)[1])
+        if state.get("auto_check_self", True) and selfupdate.install_root() \
+                and updates.due("last_self_check", 24):
+            GLib.timeout_add_seconds(4, lambda: (self.check_self_update(quiet=True), False)[1])
+
+    # ================================================================== status helpers
 
     def log(self, text: str) -> bool:
-        end = self.log_buffer.get_end_iter()
-        self.log_buffer.insert(end, text + "\n")
+        self.log_buffer.insert(self.log_buffer.get_end_iter(), text + "\n")
         mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
         self.log_view.scroll_mark_onscreen(mark)
         return False
@@ -433,10 +781,13 @@ class MainWindow(Gtk.ApplicationWindow):
         if message:
             self.status.set_text(message)
         for w in (self.gh_btn, self.web_btn, self.extract_here_btn, self.extract_to_btn,
-                  self.install_archive_btn):
+                  self.install_archive_btn, self.check_updates_btn, self.update_all_btn,
+                  self.self_check_btn, self.self_update_btn):
             w.set_sensitive(not busy)
-        self.gh_panel._update_buttons()
-        self.web_panel._update_buttons()
+        if not busy:
+            self.update_all_btn.set_sensitive(bool(self.available_updates))
+        self.gh_panel.update_buttons()
+        self.web_panel.update_buttons()
 
     def set_progress(self, fraction: Optional[float], text: str = "") -> bool:
         self.progress.show()
@@ -444,14 +795,57 @@ class MainWindow(Gtk.ApplicationWindow):
             self.progress.pulse()
         else:
             self.progress.set_fraction(max(0.0, min(1.0, fraction)))
-        self.progress.set_text(text)
-        self.progress.set_show_text(bool(text))
+        self.progress.set_text(text or "")
         return False
+
+    def _pulse_while_busy(self) -> None:
+        def pulse():
+            if self.busy and self.progress.get_visible() and self.progress.get_fraction() in (0, 1):
+                self.progress.pulse()
+            return self.busy
+        GLib.timeout_add(150, pulse)
+
+    def toast(self, text: str, action: Optional[str] = None, cb: Optional[Callable] = None,
+              seconds: int = 6) -> None:
+        self.toast_label.set_text(text)
+        self._toast_cb = cb
+        if action and cb:
+            self.toast_action.text_label.set_text(action)
+            self.toast_action.get_child().show_all()
+            self.toast_action.show()
+        else:
+            self.toast_action.hide()
+        self.toast_revealer.set_reveal_child(True)
+        if self._toast_timer:
+            GLib.source_remove(self._toast_timer)
+
+        def hide():
+            self._toast_timer = 0
+            self.toast_revealer.set_reveal_child(False)
+            return False
+
+        self._toast_timer = GLib.timeout_add_seconds(seconds, hide)
+
+    def _on_toast_action(self, *_):
+        self.toast_revealer.set_reveal_child(False)
+        if self._toast_cb:
+            self._toast_cb()
 
     def fail(self, exc: BaseException, title: str = "Something went wrong") -> bool:
         if isinstance(exc, net.Cancelled):
             self.set_busy(False, "Cancelled")
             self.log("Cancelled.")
+            return False
+        if isinstance(exc, installer.NeedsScript):
+            self.set_busy(False, "This app has its own installer")
+            if self.ask("This app comes with its own installer",
+                        f"The archive contains {exc.script.name}, which needs to run to finish the "
+                        "installation. It will open in a terminal window.\n\nOnly run it if you "
+                        "trust where the file came from.", "Run Installer"):
+                try:
+                    installer.run_script_in_terminal(exc.script)
+                except (installer.InstallError, OSError) as e:
+                    self.fail(e, "Could not run the installer")
             return False
         self.set_busy(False, f"{title}: {exc}")
         self.log(f"✖ {exc}")
@@ -462,25 +856,33 @@ class MainWindow(Gtk.ApplicationWindow):
         dlg.destroy()
         return False
 
-    def ask(self, title: str, text: str, ok: str = "Continue", destructive: bool = False) -> bool:
+    def ask(self, title: str, text: str, ok: str = "Continue", destructive: bool = False,
+            check: Optional[str] = None):
+        """Yes/no dialog. With *check*, returns (answer, checkbox_state)."""
         dlg = Gtk.MessageDialog(transient_for=self, modal=True,
                                 message_type=Gtk.MessageType.QUESTION, text=title)
         dlg.format_secondary_text(text)
+        box = None
+        if check:
+            box = Gtk.CheckButton(label=check)
+            dlg.get_message_area().pack_start(box, False, False, 6)
+            box.show()
         dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
         btn = dlg.add_button(ok, Gtk.ResponseType.OK)
         btn.get_style_context().add_class("destructive-action" if destructive else "suggested-action")
-        resp = dlg.run()
+        answer = dlg.run() == Gtk.ResponseType.OK
+        checked = bool(box and box.get_active())
         dlg.destroy()
-        return resp == Gtk.ResponseType.OK
+        return (answer, checked) if check else answer
 
-    def _open_folder(self, folder: Path) -> None:
+    def open_folder(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         try:
             Gio.AppInfo.launch_default_for_uri(folder.as_uri(), None)
         except GLib.Error as e:
             self.log(f"Could not open folder: {e.message}")
 
-    def _about(self) -> None:
+    def about(self) -> None:
         dlg = Gtk.AboutDialog(transient_for=self, modal=True)
         dlg.set_program_name(APP_NAME)
         dlg.set_version(__version__)
@@ -488,19 +890,22 @@ class MainWindow(Gtk.ApplicationWindow):
         dlg.set_authors([__author__])
         dlg.set_copyright(f"© {__author__}")
         dlg.set_license_type(Gtk.License.MIT_X11)
-        dlg.set_logo_icon_name("interstellar")
+        pb = logo_pixbuf(128)
+        if pb:
+            dlg.set_logo(pb)
         dlg.set_website("https://github.com/yeeboein/interstellar")
         dlg.run()
         dlg.destroy()
 
-    # ------------------------------------------------------------------ archive page
+    # ================================================================== open page
 
-    def _choose_archive(self) -> None:
-        chooser = Gtk.FileChooserNative(title="Open Archive", transient_for=self,
+    def choose_file(self) -> None:
+        chooser = Gtk.FileChooserNative(title="Choose an App or Archive", transient_for=self,
                                         action=Gtk.FileChooserAction.OPEN, accept_label="Open")
         flt = Gtk.FileFilter()
-        flt.set_name("Archives")
-        for suffix in archive.ARCHIVE_SUFFIXES:
+        flt.set_name("Apps and archives")
+        for suffix in list(archive.ARCHIVE_SUFFIXES) + [".AppImage", ".deb", ".rpm", ".flatpakref",
+                                                        ".flatpak", ".snap", ".run", ".sh"]:
             flt.add_pattern("*" + suffix)
             flt.add_pattern("*" + suffix.upper())
         chooser.add_filter(flt)
@@ -512,33 +917,40 @@ class MainWindow(Gtk.ApplicationWindow):
             self.open_path(Path(chooser.get_filename()))
         chooser.destroy()
 
-    def open_path(self, path: Path) -> None:
-        """Open a local file: archives are browsed, installable files are installed."""
+    def open_path(self, path: Path, install: bool = False) -> None:
+        """Archives are shown (and installed right away if *install*); app packages install."""
         path = Path(path)
+        self.show_page("open")
         kind = installer.kind_of(path) if path.is_file() else "unknown"
         if kind in ("appimage", "deb", "rpm", "pacman", "flatpak", "snap", "script", "binary"):
-            self.stack.set_visible_child_name("archive")
-            self._install_local(path)
+            self.install_local(path)
             return
-        self.stack.set_visible_child_name("archive")
         self.set_busy(True, f"Reading {path.name}…")
-        in_background(lambda: archive.list_entries(path),
-                      lambda entries: self._show_archive(path, entries),
-                      lambda e: self.fail(e, "Could not open archive"))
 
-    def _show_archive(self, path: Path, entries: list[archive.Entry]) -> bool:
+        def shown(entries):
+            self._show_archive(path, entries)
+            if install:
+                self.install_local(path)
+
+        in_background(lambda: archive.list_entries(path), shown,
+                      lambda e: self.fail(e, "Could not open the file"))
+
+    def _show_archive(self, path: Path, entries: list[archive.Entry]) -> None:
         self.current_archive = path
         self.tree_store.clear()
         nodes: dict[str, Gtk.TreeIter] = {}
         total = 0
+        folder_icon = icon("folder-symbolic", "folder")
+        exe_icon = icon("application-x-executable-symbolic", "application-x-executable")
+        file_icon = icon("text-x-generic-symbolic", "text-x-generic")
+        link_icon = icon("emblem-symbolic-link")
 
         def parent_for(parts: tuple[str, ...]):
             if not parts:
                 return None
             key = "/".join(parts)
             if key not in nodes:
-                nodes[key] = self.tree_store.append(parent_for(parts[:-1]),
-                                                    ["folder", parts[-1], ""])
+                nodes[key] = self.tree_store.append(parent_for(parts[:-1]), [folder_icon, parts[-1], ""])
             return nodes[key]
 
         for e in sorted(entries, key=lambda e: e.name):
@@ -549,54 +961,48 @@ class MainWindow(Gtk.ApplicationWindow):
                 parent_for(parts)
                 continue
             total += e.size
-            icon = ("emblem-symbolic-link" if e.is_link else
-                    "application-x-executable" if e.executable else "text-x-generic")
+            ic = link_icon if e.is_link else exe_icon if e.executable else file_icon
             self.tree_store.append(parent_for(parts[:-1]),
-                                   [icon, parts[-1], archive.human_size(e.size) if e.size else ""])
+                                   [ic, parts[-1], archive.human_size(e.size) if e.size else ""])
         files = sum(1 for e in entries if not e.is_dir)
         self.archive_title.set_text(path.name)
-        self.archive_sub.set_text(f"{files} files · {archive.human_size(total)} unpacked · "
+        self.archive_sub.set_text(f"{plural(files, 'file')}  ·  {archive.human_size(total)} unpacked  ·  "
                                   f"{archive.human_size(path.stat().st_size)} on disk")
         if len(nodes) <= 1:
             self.archive_tree.expand_all()
         else:
             self.archive_tree.expand_row(Gtk.TreePath.new_first(), False)
-        self.archive_stack.set_visible_child_name("loaded")
+        self.open_stack.set_visible_child_name("loaded")
         self.set_busy(False, f"Opened {path.name}")
-        return False
 
-    def _extract_to(self) -> None:
+    def extract_to(self) -> None:
         chooser = Gtk.FileChooserNative(title="Extract To", transient_for=self,
                                         action=Gtk.FileChooserAction.SELECT_FOLDER,
                                         accept_label="Extract Here")
         if chooser.run() == Gtk.ResponseType.ACCEPT:
             base = Path(chooser.get_filename())
-            self._extract(base / archive.default_extract_dir(self.current_archive).name)
+            self.extract(base / archive.default_extract_dir(self.current_archive).name)
         chooser.destroy()
 
-    def _extract(self, dest: Optional[Path]) -> None:
+    def extract(self, dest: Optional[Path]) -> None:
         src = self.current_archive
-        if not src:
+        if not src or self.busy:
             return
         dest = dest or archive.default_extract_dir(src)
         self.set_busy(True, f"Extracting to {dest}…")
         self.set_progress(0)
 
-        def progress(frac, name):
-            GLib.idle_add(self.set_progress, frac, name)
-
         def done(_):
             self.set_busy(False, f"Extracted to {dest}")
             self.log(f"✔ Extracted {src.name} → {dest}")
-            self._open_folder(dest)
-            return False
+            self.toast(f"Extracted to {dest.name}", "Show Files", lambda: self.open_folder(dest))
 
-        in_background(lambda: archive.extract(src, dest, progress), done,
-                      lambda e: self.fail(e, "Extraction failed"))
+        in_background(lambda: archive.extract(src, dest, lambda f, n: GLib.idle_add(self.set_progress, f, n)),
+                      done, lambda e: self.fail(e, "Extraction failed"))
 
-    # ------------------------------------------------------------------ install flows
+    # ================================================================== install flows
 
-    def _install_local(self, path: Optional[Path], meta: Optional[dict] = None) -> None:
+    def install_local(self, path: Optional[Path], meta: Optional[dict] = None) -> None:
         if path is None or self.busy:
             return
         meta = meta or {}
@@ -617,38 +1023,27 @@ class MainWindow(Gtk.ApplicationWindow):
                                              "knows how to install."), "Can't install this file")
             return
         name = meta.get("name") or installer.guess_app_name(path.name)
-        self.log_expander.set_expanded(True)
         self.set_busy(True, f"Installing {name}…")
-        self.set_progress(None)
+        self.set_progress(None, "Installing…")
+        self._pulse_while_busy()
+        in_background(lambda: installer.install(
+            path, self.bg_log, name=name, source=meta.get("source", str(path)),
+            version=meta.get("version", ""),
+            progress=lambda f, t: GLib.idle_add(self.set_progress, f, "Extracting…")),
+            self._installed_ok, lambda e: self.fail(e, "Installation failed"))
 
-        def progress(frac, text):
-            GLib.idle_add(self.set_progress, frac, text)
-
-        in_background(lambda: installer.install(path, self.bg_log, name=name,
-                                                source=meta.get("source", str(path)),
-                                                version=meta.get("version", ""), progress=progress),
-                      self._installed_ok, lambda e: self.fail(e, "Installation failed"))
-
-    def _installed_ok(self, rec: dict) -> bool:
+    def _installed_ok(self, rec: dict) -> None:
         self.set_busy(False, f"{rec['name']} is installed")
         self.refresh_installed()
-        can_launch = bool(rec.get("exec") or rec.get("desktop_id"))
-        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
-                                text=f"{rec['name']} is installed")
-        dlg.format_secondary_text("You can find it in your applications menu and on the "
-                                  "Installed tab." if can_launch else
-                                  "You can manage it on the Installed tab.")
-        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
-        if can_launch:
-            dlg.add_button("Launch", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
-        if dlg.run() == Gtk.ResponseType.OK:
-            self._launch(rec)
-        dlg.destroy()
-        return False
+        if rec.get("exec") or rec.get("desktop_id"):
+            self.toast(f"🚀  {rec['name']} is installed and in your app menu", "Open",
+                       lambda: self.launch(rec), seconds=10)
+        else:
+            self.toast(f"{rec['name']} is installed", "View", lambda: self.show_page("installed"))
 
     def _download(self, asset: net.Asset, dest_dir: Path, then: Callable[[Path], None]) -> None:
         self.set_busy(True, f"Downloading {asset.name}…", cancellable=True)
-        self.set_progress(0)
+        self.set_progress(0, "Starting…")
         cancel = self.cancel_event
         self.log(f"Downloading {asset.url}")
 
@@ -663,59 +1058,57 @@ class MainWindow(Gtk.ApplicationWindow):
             self.set_busy(False, f"Downloaded {path.name}")
             self.log(f"Saved {path}")
             then(path)
-            return False
 
-        name = asset.name if "/" not in asset.name and asset.name.strip() else None
+        name = asset.name if "/" not in asset.name and asset.name.strip() and \
+            not asset.name.startswith("Source code") else None
         in_background(lambda: net.download(asset.url, dest_dir, progress, cancel, filename=name),
                       finished, lambda e: self.fail(e, "Download failed"))
 
     def download_and_install(self, asset: net.Asset, meta: dict) -> None:
-        if asset.kind == "Tar archive" and asset.name.startswith("Source code"):
+        if asset.name.startswith("Source code"):
             self.fail(installer.InstallError(
                 "This project publishes only source code, which has to be built before it can "
                 "be installed. Use “Download Only” to get it."), "Can't install source code")
             return
-        meta = dict(meta)
-        self._download(asset, paths.download_dir(), lambda p: self._install_local(p, meta))
+        self._download(asset, paths.download_dir(), lambda p: self.install_local(p, dict(meta)))
 
     def download_only(self, asset: net.Asset) -> None:
         def after(path: Path):
-            if archive.is_archive_name(path.name) and installer.kind_of(path) == "archive":
-                if self.ask("Download finished", f"Saved {path.name} to {path.parent}.\n\n"
-                            "Open the archive now?", "Open Archive"):
-                    self.open_path(path)
+            if installer.kind_of(path) == "archive":
+                self.toast(f"Saved {path.name} to {path.parent.name}", "Open",
+                           lambda: self.open_path(path))
             else:
-                self._open_folder(path.parent)
+                self.toast(f"Saved {path.name} to {path.parent.name}", "Show",
+                           lambda: self.open_folder(path.parent))
 
         self._download(asset, paths.user_downloads(), after)
 
-    # ------------------------------------------------------------------ github / web
+    # ================================================================== github / web
 
     def github_search(self, text: Optional[str] = None) -> None:
         if text is not None:
             self.gh_entry.set_text(text)
-        text = self.gh_entry.get_text()
-        repo = net.parse_github(text)
+        repo = net.parse_github(self.gh_entry.get_text())
         if not repo:
             self.fail(net.NetError("Enter a repository like “owner/name” or a github.com link."),
                       "Not a GitHub repository")
             return
-        self.stack.set_visible_child_name("github")
+        self.show_page("github")
         self.set_busy(True, f"Looking up {repo[0]}/{repo[1]} on GitHub…")
         self.gh_repo = repo
         in_background(lambda: net.github_releases(*repo), self._show_releases,
                       lambda e: self.fail(e, "Could not get releases"))
 
-    def _show_releases(self, releases: list[net.Release]) -> bool:
+    def _show_releases(self, releases: list[net.Release]) -> None:
         self.gh_data = releases
         self.gh_releases.remove_all()
         for r in releases:
             self.gh_releases.append_text(r.label + (f"   ·   {r.published}" if r.published else ""))
-        # Prefer the newest stable release that actually ships files.
+        self.gh_rel_row.set_no_show_all(False)
+        self.gh_rel_row.show_all()
         best = next((i for i, r in enumerate(releases) if not r.prerelease and r.assets), 0)
         self.gh_releases.set_active(best)
-        self.set_busy(False, f"Found {len(releases)} release(s) for {'/'.join(self.gh_repo)}")
-        return False
+        self.set_busy(False, f"Found {plural(len(releases), 'release')} for {'/'.join(self.gh_repo)}")
 
     def _on_release_changed(self, combo: Gtk.ComboBoxText) -> None:
         i = combo.get_active()
@@ -746,7 +1139,7 @@ class MainWindow(Gtk.ApplicationWindow):
         except net.NetError as e:
             self.fail(e, "Invalid address")
             return
-        self.stack.set_visible_child_name("web")
+        self.show_page("web")
         self.set_busy(True, f"Checking {url}…")
 
         def work():
@@ -761,95 +1154,90 @@ class MainWindow(Gtk.ApplicationWindow):
             host = net.urllib.parse.urlparse(page).hostname or page
             self.web_panel.set_assets(assets, {"source": page})
             if not assets:
-                self.web_panel.hint.set_text("No downloadable app files were found on that page. "
-                                             "Try pasting the download link itself.")
-            self.set_busy(False, f"Found {len(assets)} file(s) on {host}")
-            return False
+                self.web_panel.set_placeholder("No downloadable app files were found on that page.\n"
+                                               "Try pasting the download link itself.")
+            self.set_busy(False, f"Found {plural(len(assets), 'file')} on {host}")
 
         in_background(work, done, lambda e: self.fail(e, "Could not load that address"))
 
-    # ------------------------------------------------------------------ installed page
-
-    def _on_page_changed(self, *_):
-        if self.stack.get_visible_child_name() == "installed":
-            self.refresh_installed()
+    # ================================================================== installed page
 
     def refresh_installed(self) -> None:
         for child in self.installed_list.get_children():
             self.installed_list.remove(child)
-        records = sorted(installer.load_registry(), key=lambda r: r.get("name", "").lower())
-        for rec in records:
-            self.installed_list.add(self._installed_row(rec))
+        upd_ids = {u.record_id for u in self.available_updates}
+        for rec in sorted(installer.load_registry(), key=lambda r: r.get("name", "").lower()):
+            self.installed_list.add(self._installed_row(rec, rec.get("id") in upd_ids))
         self.installed_list.show_all()
 
-    def _installed_row(self, rec: dict) -> Gtk.Widget:
-        row = Gtk.ListBoxRow()
-        box = Gtk.Box(spacing=12)
-        box.set_border_width(10)
-        icon_path = next((f for f in rec.get("files", []) if "/icons/" in f and Path(f).exists()), None)
-        if icon_path:
-            try:
-                from gi.repository import GdkPixbuf
-                pb = GdkPixbuf.Pixbuf.new_from_file_at_size(icon_path, 40, 40)
-                img = Gtk.Image.new_from_pixbuf(pb)
-            except GLib.Error:
-                img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
-        else:
-            img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
-        img.set_pixel_size(40)
-        box.pack_start(img, False, False, 0)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
-        text.pack_start(_label(rec.get("name", "?"), "app-row-title"), False, False, 0)
-        bits = [rec.get("kind", "").upper()]
+    def _installed_row(self, rec: dict, has_update: bool) -> Gtk.Widget:
+        row = Gtk.ListBoxRow(activatable=False)
+        box = Gtk.Box(spacing=14)
+        box.set_border_width(12)
+        box.pack_start(app_icon_image(rec, 44), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+        title = Gtk.Box(spacing=8)
+        title.pack_start(label(rec.get("name", "?"), "row-title"), False, False, 0)
         if rec.get("version"):
-            bits.append(rec["version"])
-        bits.append(f"installed {rec.get('installed_at', '')}")
-        sub = _label(" · ".join(bits), "hero-sub")
-        text.pack_start(sub, False, False, 0)
+            title.pack_start(pill(rec["version"]), False, False, 0)
+        if has_update:
+            title.pack_start(pill("Update available", "update"), False, False, 0)
+        text.pack_start(title, False, False, 0)
+        kind = {"appimage": "AppImage", "archive": "App folder", "deb": "Debian package",
+                "rpm": "RPM package", "flatpak": "Flatpak", "snap": "Snap",
+                "pacman": "Arch package", "binary": "Program"}.get(rec.get("kind"), rec.get("kind", ""))
+        text.pack_start(label(f"{kind}  ·  installed {rec.get('installed_at', '')}", "row-sub"), False, False, 0)
         if rec.get("source"):
-            src = _label(rec["source"], "hero-sub")
-            src.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-            text.pack_start(src, False, False, 0)
+            text.pack_start(label(rec["source"], "row-sub", "faint", ellipsize=True), False, False, 0)
         box.pack_start(text, True, True, 0)
 
+        if has_update:
+            upd = next(u for u in self.available_updates if u.record_id == rec.get("id"))
+            ubtn = button("Update", icon("software-update-available-symbolic", "go-down-symbolic"))
+            ubtn.set_valign(Gtk.Align.CENTER)
+            ubtn.connect("clicked", lambda *_: self.apply_updates([upd]))
+            box.pack_start(ubtn, False, False, 0)
         if rec.get("exec") or rec.get("desktop_id"):
-            launch = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
-            launch.connect("clicked", lambda *_: self._launch(rec))
+            launch = button("Open", "media-playback-start-symbolic", "primary")
+            launch.set_valign(Gtk.Align.CENTER)
+            launch.connect("clicked", lambda *_: self.launch(rec))
             box.pack_start(launch, False, False, 0)
         folder = next((Path(f) for f in rec.get("files", [])
                        if Path(f).is_dir() or f.endswith(".AppImage")), None)
         if folder:
             fbtn = Gtk.Button.new_from_icon_name("folder-symbolic", Gtk.IconSize.BUTTON)
+            fbtn.get_style_context().add_class("flat-icon")
             fbtn.set_valign(Gtk.Align.CENTER)
             fbtn.set_tooltip_text("Show files")
-            fbtn.connect("clicked", lambda *_: self._open_folder(folder if folder.is_dir() else folder.parent))
+            fbtn.connect("clicked", lambda *_: self.open_folder(folder if folder.is_dir() else folder.parent))
             box.pack_start(fbtn, False, False, 0)
-        rm = Gtk.Button(label="Uninstall", valign=Gtk.Align.CENTER)
-        rm.get_style_context().add_class("destructive-action")
-        rm.connect("clicked", lambda *_: self._uninstall(rec))
+        rm = button("Uninstall", "user-trash-symbolic", "danger")
+        rm.set_valign(Gtk.Align.CENTER)
+        rm.connect("clicked", lambda *_: self.uninstall_app(rec))
         box.pack_start(rm, False, False, 0)
         row.add(box)
         return row
 
-    def _launch(self, rec: dict) -> None:
+    def launch(self, rec: dict) -> None:
         try:
             installer.launch(rec)
             self.status.set_text(f"Launched {rec.get('name')}")
         except (installer.InstallError, OSError) as e:
             self.fail(e, "Could not launch app")
 
-    def _uninstall(self, rec: dict) -> None:
+    def uninstall_app(self, rec: dict) -> None:
         if self.busy or not self.ask(f"Uninstall {rec.get('name')}?",
                                      "The app and the shortcuts Interstellar created for it "
                                      "will be removed.", "Uninstall", destructive=True):
             return
-        self.log_expander.set_expanded(True)
         self.set_busy(True, f"Uninstalling {rec.get('name')}…")
 
         def done(_):
             self.set_busy(False, f"{rec.get('name')} was uninstalled")
+            self.available_updates = [u for u in self.available_updates if u.record_id != rec.get("id")]
+            self._update_badge()
             self.refresh_installed()
-            return False
+            self.toast(f"{rec.get('name')} was uninstalled")
 
         def failed(exc):
             self.fail(exc, "Uninstall failed")
@@ -857,9 +1245,241 @@ class MainWindow(Gtk.ApplicationWindow):
 
         in_background(lambda: installer.uninstall(rec, self.bg_log), done, failed)
 
-    # ------------------------------------------------------------------ drag and drop
+    # ================================================================== app updates
+
+    def _update_badge(self) -> None:
+        n = len(self.available_updates)
+        self.update_badge.set_text(str(n))
+        self.update_badge.set_visible(n > 0)
+        self.update_all_btn.set_sensitive(n > 0 and not self.busy)
+
+    def refresh_updates(self) -> None:
+        for child in self.updates_list.get_children():
+            self.updates_list.remove(child)
+        records = {r["id"]: r for r in installer.load_registry()}
+        self.available_updates = [u for u in self.available_updates if u.record_id in records]
+        for upd in self.available_updates:
+            self.updates_list.add(self._update_row(upd, records[upd.record_id]))
+        self.updates_list.show_all()
+        n_github = len(updates.updatable(list(records.values())))
+        last = float(updates.load_state().get("last_check", 0) or 0)
+        if not records:
+            self.updates_placeholder.set_text("You haven't installed any apps yet.")
+        elif not n_github:
+            self.updates_placeholder.set_text("Only apps installed from GitHub can be updated "
+                                              "automatically.\nYou don't have any yet.")
+        else:
+            self.updates_placeholder.set_text("✨  All your apps are up to date.")
+        count = len(self.available_updates)
+        self.updates_info.set_text(
+            (f"{plural(count, 'update')} available  ·  " if count else "")
+            + f"{plural(n_github, 'app')} from GitHub  ·  last checked {ago(last)}")
+        self._update_badge()
+
+    def _update_row(self, upd: updates.Update, rec: dict) -> Gtk.Widget:
+        row = Gtk.ListBoxRow(activatable=False)
+        box = Gtk.Box(spacing=14)
+        box.set_border_width(12)
+        box.pack_start(app_icon_image(rec, 44), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        text.pack_start(label(upd.name, "row-title"), False, False, 0)
+        vers = Gtk.Box(spacing=6)
+        vers.pack_start(pill(upd.current or "?"), False, False, 0)
+        vers.pack_start(label("→", "dim"), False, False, 0)
+        vers.pack_start(pill(upd.latest, "update"), False, False, 0)
+        text.pack_start(vers, False, False, 0)
+        size = f"  ·  {archive.human_size(upd.asset.size)}" if upd.asset.size else ""
+        text.pack_start(label(upd.asset.name + size, "row-sub", ellipsize=True), False, False, 0)
+        box.pack_start(text, True, True, 0)
+        btn = button("Update", icon("software-update-available-symbolic", "go-down-symbolic"), "primary")
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.connect("clicked", lambda *_: self.apply_updates([upd]))
+        box.pack_end(btn, False, False, 0)
+        row.add(box)
+        return row
+
+    def check_app_updates(self, quiet: bool = False) -> None:
+        if self.busy:
+            return
+        records = installer.load_registry()
+        if not updates.updatable(records):
+            if not quiet:
+                self.refresh_updates()
+                self.toast("No apps from GitHub to check")
+            return
+        self.set_busy(True, "Checking your apps for updates…")
+
+        def done(found):
+            self.available_updates = found
+            self.set_busy(False, f"{plural(len(found), 'update')} available" if found else "All apps are up to date")
+            self.refresh_updates()
+            self.refresh_installed()
+            if found:
+                self.toast(f"{plural(len(found), 'app update')} available", "View",
+                           lambda: self.show_page("updates"))
+            elif not quiet:
+                self.toast("✨  All your apps are up to date")
+
+        def failed(exc):
+            if quiet:
+                self.set_busy(False, "Could not check for updates")
+                self.log(f"Update check failed: {exc}")
+            else:
+                self.fail(exc, "Could not check for updates")
+
+        in_background(lambda: updates.check_all(records, self.bg_log), done, failed)
+
+    def apply_updates(self, todo: list[updates.Update]) -> None:
+        if self.busy or not todo:
+            return
+        self.set_busy(True, f"Updating {plural(len(todo), 'app')}…", cancellable=True)
+        cancel = self.cancel_event
+        self.set_progress(0, "")
+
+        def work():
+            records = {r["id"]: r for r in installer.load_registry()}
+            done_ids, errors = [], []
+            for n, upd in enumerate(todo, 1):
+                rec = records.get(upd.record_id)
+                if not rec:
+                    continue
+                prefix = f"[{n}/{len(todo)}] {upd.name}: "
+                self.bg_log(f"Updating {upd.name} {upd.current} → {upd.latest}")
+
+                def progress(d, t, prefix=prefix):
+                    text = f"{archive.human_size(d)} of {archive.human_size(t)}" if t else archive.human_size(d)
+                    GLib.idle_add(self.set_progress, d / t if t else None, prefix + text)
+
+                try:
+                    path = net.download(upd.asset.url, paths.download_dir(), progress, cancel,
+                                        filename=upd.asset.name)
+                    GLib.idle_add(self.set_progress, None, prefix + "installing…")
+                    installer.install(path, self.bg_log, name=rec["name"],
+                                      source=rec.get("source", ""), version=upd.latest)
+                    done_ids.append(upd.record_id)
+                except net.Cancelled:
+                    raise
+                except KNOWN_ERRORS as e:
+                    errors.append(f"{upd.name}: {e}")
+                    self.bg_log(f"✖ {upd.name}: {e}")
+            return done_ids, errors
+
+        def done(result):
+            done_ids, errors = result
+            self.available_updates = [u for u in self.available_updates if u.record_id not in done_ids]
+            self.set_busy(False, f"Updated {plural(len(done_ids), 'app')}")
+            self.refresh_updates()
+            self.refresh_installed()
+            if errors:
+                self.fail(installer.InstallError("\n".join(errors)), "Some updates failed")
+            else:
+                self.toast(f"🚀  Updated {plural(len(done_ids), 'app')}")
+
+        in_background(work, done, lambda e: self.fail(e, "Update failed"))
+
+    # ================================================================== self update / uninstall
+
+    def check_self_update(self, quiet: bool = False) -> None:
+        if self.busy:
+            return
+        if not quiet:
+            self.set_busy(True, "Checking for a new version of Interstellar…")
+        self.self_update_status.set_text("Checking…")
+
+        def done(info):
+            updates.save_state(last_self_check=time.time())
+            self.self_update_info = info
+            if not quiet:
+                self.set_busy(False, "Interstellar update available" if info else "Interstellar is up to date")
+            if info:
+                msg = info.get("message") or "Improvements and fixes"
+                self.self_update_status.set_text(f"A new version is available ({info.get('date', '')}): {msg}")
+                self.self_update_btn.set_no_show_all(False)
+                self.self_update_btn.show_all()
+                self.toast("A new version of Interstellar is available", "Update",
+                           lambda: (self.show_page("settings"), self.apply_self_update()), seconds=12)
+            else:
+                self.self_update_status.set_text("✨  You have the latest version of Interstellar.")
+                self.self_update_btn.hide()
+
+        def failed(exc):
+            self.self_update_status.set_text(f"Could not check for updates: {exc}")
+            if quiet:
+                self.log(f"Interstellar update check failed: {exc}")
+            else:
+                self.fail(exc, "Could not check for updates")
+
+        in_background(selfupdate.check, done, failed)
+
+    def apply_self_update(self) -> None:
+        if self.busy:
+            return
+        self.set_busy(True, "Updating Interstellar…")
+        self.set_progress(None, "Downloading…")
+        self._pulse_while_busy()
+        sha = (self.self_update_info or {}).get("sha")
+
+        def done(_):
+            self.set_busy(False, "Interstellar was updated")
+            self.self_update_btn.hide()
+            self.self_update_status.set_text("✔ Updated – restart Interstellar to use the new version.")
+            if self.ask("Interstellar was updated", "Restart now to use the new version?", "Restart"):
+                selfupdate.restart()
+
+        in_background(lambda: selfupdate.apply(self.bg_log, sha), done,
+                      lambda e: self.fail(e, "Could not update Interstellar"))
+
+    def _on_integration_toggled(self, sw: Gtk.Switch, _p) -> None:
+        try:
+            if sw.get_active():
+                integration.install(selfupdate.launcher_path(), self.log)
+                updates.save_state(integration_off=False)
+                self.toast("“Install with Interstellar” added to right-click menus")
+            else:
+                integration.remove(self.log)
+                updates.save_state(integration_off=True)
+                self.toast("Right-click menu entries removed")
+        except OSError as e:
+            self.fail(e, "Could not change file manager integration")
+
+    def uninstall_self(self) -> None:
+        if self.busy:
+            return
+        n = len(installer.load_registry())
+        text = ("Interstellar, its menu entry and its right-click options will be removed from "
+                "this computer.")
+        if n:
+            ok, remove_apps = self.ask("Uninstall Interstellar?", text, "Uninstall", True,
+                                       check=f"Also uninstall the {plural(n, 'app')} I installed "
+                                             "with Interstellar")
+        else:
+            ok, remove_apps = self.ask("Uninstall Interstellar?", text, "Uninstall", True), False
+        if not ok:
+            return
+        self.log_toggle.set_active(True)
+        self.set_busy(True, "Uninstalling Interstellar…")
+
+        def done(_):
+            self.set_busy(False, "Interstellar was uninstalled")
+            dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                    buttons=Gtk.ButtonsType.CLOSE, text="Interstellar was uninstalled")
+            dlg.format_secondary_text("Thanks for using Interstellar. Goodbye! 👋")
+            dlg.run()
+            dlg.destroy()
+            self.get_application().quit()
+
+        in_background(lambda: selfupdate.uninstall_self(self.bg_log, remove_apps), done,
+                      lambda e: self.fail(e, "Could not uninstall Interstellar"))
+
+    # ================================================================== drag and drop / targets
+
+    def _on_drag_motion(self, *_):
+        if self.stack.get_visible_child_name() == "open":
+            self.dropzone.get_style_context().add_class("drag-over")
+        return False
 
     def _on_drop(self, _widget, _ctx, _x, _y, data, _info, _time):
+        self.dropzone.get_style_context().remove_class("drag-over")
         uris = data.get_uris() or []
         if not uris:
             text = data.get_text()
@@ -867,14 +1487,15 @@ class MainWindow(Gtk.ApplicationWindow):
         for uri in uris[:1]:
             self.open_target(uri)
 
-    def open_target(self, target: str) -> None:
+    def open_target(self, target: str, install: bool = False) -> None:
         """Open a file path, file:// URI, GitHub repo or web URL."""
         if target.startswith("file://"):
-            self.open_path(Path(Gio.File.new_for_uri(target).get_path()))
-        elif target.startswith(("http://", "https://")) or net.parse_github(target) and not Path(target).exists():
+            self.open_path(Path(Gio.File.new_for_uri(target).get_path()), install)
+        elif target.startswith(("http://", "https://")) or \
+                (net.parse_github(target) and not Path(target).exists()):
             if net.parse_github(target) and "/releases/download/" not in target:
                 self.github_search(target)
             else:
                 self.web_search(target)
         else:
-            self.open_path(Path(target).expanduser())
+            self.open_path(Path(target).expanduser(), install)

@@ -27,8 +27,19 @@ class InstallError(Exception):
 # --------------------------------------------------------------------------- helpers
 
 
+class NeedsScript(InstallError):
+    """The archive ships its own installer script instead of a ready-to-run program."""
+
+    def __init__(self, script: Path):
+        super().__init__(f"{script.name} must be run to finish installing")
+        self.script = script
+
+
 def kind_of(path: Path) -> str:
+    path = Path(path)
     n = path.name.lower()
+    if not path.exists():
+        return kind_from_name(n)
     if n.endswith(".appimage"):
         return "appimage"
     if n.endswith(".deb"):
@@ -51,6 +62,17 @@ def kind_of(path: Path) -> str:
     if _is_elf(path):
         return "binary"
     return "unknown"
+
+
+def kind_from_name(name: str) -> str:
+    n = name.lower()
+    for kind, suffixes in (("appimage", (".appimage",)), ("deb", (".deb",)), ("rpm", (".rpm",)),
+                           ("pacman", (".pkg.tar.zst", ".pkg.tar.xz")),
+                           ("flatpak", (".flatpakref", ".flatpak")), ("snap", (".snap",)),
+                           ("script", (".sh", ".run", ".bin"))):
+        if n.endswith(suffixes):
+            return kind
+    return "archive" if archive.is_archive_name(n) else "unknown"
 
 
 def _is_elf(p: Path) -> bool:
@@ -406,6 +428,54 @@ def _find_icon(root: Path, slug: str) -> Optional[Path]:
     return best if best_score >= 10 else None
 
 
+INSTALL_SCRIPTS = ("install.sh", "install", "setup.sh", "installer.sh", "install.run")
+
+
+def _read_desktop(path: Path) -> dict:
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read(path, encoding="utf-8")
+        return dict(cp["Desktop Entry"])
+    except (KeyError, configparser.Error, UnicodeDecodeError):
+        return {}
+
+
+def _desktop_hints(root: Path, slug: str) -> tuple[Optional[str], Optional[Path], Optional[Path]]:
+    """Use a .desktop file shipped inside the archive: (name, executable, icon)."""
+    for desk in sorted(root.rglob("*.desktop"))[:20]:
+        entry = _read_desktop(desk)
+        if entry.get("type", "Application") != "Application" or not entry.get("exec"):
+            continue
+        try:
+            prog = shlex.split(entry["exec"])[0]
+        except (ValueError, IndexError):
+            continue
+        exe = None
+        for cand in (desk.parent / prog, root / prog, *root.rglob(Path(prog).name)):
+            try:
+                if cand.is_file() and archive.is_executable_file(cand) and \
+                        cand.resolve().is_relative_to(root.resolve()):
+                    exe = cand
+                    break
+            except (OSError, ValueError):
+                continue
+        icon = None
+        icon_name = entry.get("icon", "")
+        if icon_name:
+            if "/" in icon_name:
+                c = root / icon_name.lstrip("/")
+                icon = c if c.is_file() else None
+            if icon is None:
+                for ext in (".svg", ".png", ".xpm"):
+                    hits = sorted(root.rglob(Path(icon_name).name + ext), key=lambda p: -p.stat().st_size)
+                    if hits:
+                        icon = hits[0]
+                        break
+        if exe:
+            return entry.get("name"), exe, icon
+    return None, None, None
+
+
 def _install_archive(path: Path, rec: dict, log: LogCb, progress) -> None:
     paths.apps_dir().mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".interstellar-", dir=paths.apps_dir()))
@@ -414,28 +484,49 @@ def _install_archive(path: Path, rec: dict, log: LogCb, progress) -> None:
         archive.extract(path, staging, progress)
         root = archive.single_root(staging)
         exes = find_executables(root)
+        elves = [e for e in exes if _is_elf(e)]
+
+        # A tarball that just wraps an AppImage: install the AppImage itself.
+        inner = sorted(p for p in root.rglob("*") if p.name.lower().endswith(".appimage")
+                       and p.is_file() and not p.is_symlink())
+        if inner and not elves:
+            log(f"Found {inner[0].name} inside the archive")
+            _install_appimage(inner[0], rec, log, progress)
+            return
+
+        name, desk_exe, desk_icon = _desktop_hints(root, rec["slug"])
+        scripts = [root / s for s in INSTALL_SCRIPTS if (root / s).is_file()]
         is_source = any((root / m).exists() for m in SOURCE_MARKERS)
-        if is_source and not any(_is_elf(e) for e in exes):
+        if scripts and not elves and not desk_exe:
+            keep = paths.download_dir() / f"{rec['slug']}-installer"
+            shutil.rmtree(keep, ignore_errors=True)
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(root), str(keep))
+            raise NeedsScript(keep / scripts[0].name)
+        if is_source and not elves and not desk_exe:
             raise InstallError(
                 "This archive contains source code, not a ready-to-run app, so it can't be "
-                "installed automatically. Use “Download only” and follow the project's build "
+                "installed automatically. Use “Download Only” and follow the project's build "
                 "instructions (usually in README).")
         dest = paths.apps_dir() / rec["slug"]
         if dest.exists():
             log(f"Replacing previous version in {dest}")
             shutil.rmtree(dest)
+        rel_exe = desk_exe.relative_to(root) if desk_exe else None
+        rel_icon = desk_icon.relative_to(root) if desk_icon else None
         shutil.move(str(root), str(dest))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     log(f"Installed files to {dest}")
     rec["files"].append(str(dest))
-    exes = find_executables(dest)
-    main = pick_main_executable(dest, rec["slug"], exes)
+    if name and rec["name"] == guess_app_name(path.name):
+        rec["name"] = name
+    main = dest / rel_exe if rel_exe else pick_main_executable(dest, rec["slug"], find_executables(dest))
     if main is None:
         log("No program to launch was found inside; the files are available in the folder above.")
         return
     log(f"Main program: {main.relative_to(dest)}")
-    icon_src = _find_icon(dest, rec["slug"])
+    icon_src = dest / rel_icon if rel_icon else _find_icon(dest, rec["slug"])
     icon = _install_icon(icon_src, rec["slug"]) if icon_src else None
     if icon:
         rec["files"].append(icon)
