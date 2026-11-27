@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Interstellar
+GenericName=App Installer & Archive Manager
+Comment=Open archives and install apps from GitHub or any website
+Exec=interstellar %U
+Icon=interstellar
+Terminal=false
+Categories=System;PackageManager;Utility;Archiving;
+Keywords=install;installer;github;appimage;deb;rpm;tar;gz;zip;archive;extract;
+MimeType=application/x-compressed-tar;application/x-tar;application/gzip;application/x-gzip;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/zip;application/vnd.appimage;application/x-iso9660-appimage;application/vnd.debian.binary-package;application/x-rpm;application/vnd.flatpak.ref;
+StartupNotify=true

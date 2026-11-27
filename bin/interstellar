@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Launcher for Interstellar (uses the system Python, which has PyGObject)."""
+import os
+import sys
+
+here = os.path.dirname(os.path.realpath(__file__))
+# Installed layout: <prefix>/lib/interstellar/{interstellar-launcher,interstellar/}
+# Source checkout:  <repo>/{bin/interstellar,interstellar/}
+for candidate in (here, os.path.join(here, "..")):
+    if os.path.isfile(os.path.join(candidate, "interstellar", "__init__.py")):
+        sys.path.insert(0, os.path.abspath(candidate))
+        break
+
+from interstellar.app import main  # noqa: E402
+
+sys.exit(main())
