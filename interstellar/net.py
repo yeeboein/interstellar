@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -10,6 +11,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -29,15 +31,36 @@ class Cancelled(Exception):
     pass
 
 
+class RateLimited(NetError):
+    pass
+
+
+class ChecksumMismatch(NetError):
+    pass
+
+
 def _request(url: str, accept: Optional[str] = None) -> urllib.request.Request:
     headers = {"User-Agent": USER_AGENT}
     if accept:
         headers["Accept"] = accept
     host = urllib.parse.urlparse(url).hostname or ""
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = github_token()
     if token and host == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
     return urllib.request.Request(url, headers=headers)
+
+
+def github_token() -> str:
+    """Token from the environment, or the one saved in Settings."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        return token.strip()
+    try:
+        from interstellar import paths
+        data = json.loads((paths.app_data_dir() / "state.json").read_text())
+        return str(data.get("github_token") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 def normalize_url(text: str) -> str:
@@ -139,8 +162,9 @@ def fetch_json(url: str):
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise NetError("Not found (is the repository name right, and is it public?)") from e
-        if e.code == 403:
-            raise NetError("GitHub rate limit reached. Try again later or set GITHUB_TOKEN.") from e
+        if e.code in (403, 429):
+            raise RateLimited("GitHub's hourly limit for anonymous lookups was reached. "
+                              "Add a free GitHub token in Settings to lift it.") from e
         raise NetError(f"GitHub answered {e.code} {e.reason}") from e
     except (urllib.error.URLError, OSError) as e:
         raise NetError(f"Could not reach GitHub: {getattr(e, 'reason', e)}") from e
@@ -223,6 +247,8 @@ def score_asset(name: str, arch: Optional[str] = None, family: Optional[str] = N
     if kind == "File":
         return -20
     score = 0
+    if re.search(r"(^|[-_.])(src|source|sources)([-_.]|$)", n):
+        score -= 30
     mine = ARCH_ALIASES.get(arch, (arch,))
     others = [a for k, v in ARCH_ALIASES.items() if k != arch for a in v]
     if any(a in n for a in mine):
@@ -258,6 +284,7 @@ class Asset:
     score: int = 0
     kind: str = "File"
     recommended: bool = False
+    digest: str = ""  # "sha256:<hex>" when GitHub provides one
 
 
 @dataclass
@@ -268,6 +295,7 @@ class Release:
     published: str
     assets: list[Asset] = field(default_factory=list)
     source_url: str = ""
+    loaded: bool = True  # False: assets still need fetching (web fallback)
 
     @property
     def label(self) -> str:
@@ -290,6 +318,8 @@ def rank_assets(assets: list[Asset]) -> list[Asset]:
 GITHUB_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?(?:[/?#].*)?$")
 SHORT_RE = re.compile(r"^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$")
+TAG_RE = re.compile(r"github\.com/[^/]+/[^/]+/releases/tag/([^/?#]+)")
+ASSET_RE = re.compile(r"github\.com/[^/]+/[^/]+/releases/download/[^/]+/[^/?#]+")
 
 
 def parse_github(text: str) -> Optional[tuple[str, str]]:
@@ -300,25 +330,204 @@ def parse_github(text: str) -> Optional[tuple[str, str]]:
     return m.group(1), m.group(2)
 
 
+def github_tag_in(text: str) -> Optional[str]:
+    m = TAG_RE.search(text)
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
+def is_github_asset_url(text: str) -> bool:
+    return bool(ASSET_RE.search(text))
+
+
+def _source_url(owner: str, repo: str, ref: str) -> str:
+    # codeload is not subject to the API rate limit
+    return f"https://codeload.github.com/{owner}/{repo}/tar.gz/{urllib.parse.quote(ref)}"
+
+
 def github_releases(owner: str, repo: str, limit: int = 15) -> list[Release]:
+    """Releases via the API, falling back to github.com's public pages when rate limited."""
+    try:
+        return _releases_api(owner, repo, limit)
+    except NetError as api_error:
+        if "Not found" in str(api_error):
+            raise
+        try:
+            return _releases_web(owner, repo, limit)
+        except NetError:
+            raise api_error
+
+
+def _releases_api(owner: str, repo: str, limit: int) -> list[Release]:
     data = fetch_json(f"https://api.github.com/repos/{owner}/{repo}/releases?per_page={limit}")
     releases = []
     for r in data:
         if r.get("draft"):
             continue
-        assets = [Asset(a["name"], a["browser_download_url"], a.get("size", 0))
-                  for a in r.get("assets", [])]
-        rel = Release(r.get("tag_name", ""), r.get("name") or "", bool(r.get("prerelease")),
-                      (r.get("published_at") or "")[:10], rank_assets(assets),
-                      r.get("tarball_url") or "")
-        releases.append(rel)
+        assets = [Asset(a["name"], a["browser_download_url"], a.get("size", 0),
+                        digest=a.get("digest") or "") for a in r.get("assets", [])]
+        tag = r.get("tag_name", "")
+        releases.append(Release(tag, r.get("name") or "", bool(r.get("prerelease")),
+                                (r.get("published_at") or "")[:10], rank_assets(assets),
+                                _source_url(owner, repo, tag)))
     if not releases:
-        # No formal releases: fall back to the default branch snapshot.
-        info = fetch_json(f"https://api.github.com/repos/{owner}/{repo}")
-        branch = info.get("default_branch", "main")
-        releases.append(Release(branch, "Latest source code (no releases published)", False, "",
-                                [], f"https://api.github.com/repos/{owner}/{repo}/tarball/{branch}"))
+        releases.append(Release("HEAD", "Latest source code (no releases published)", False, "",
+                                [], _source_url(owner, repo, "HEAD")))
     return releases
+
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def parse_releases_atom(xml_text: str) -> list[tuple[str, str, str]]:
+    """[(tag, title, date)] from github.com/<o>/<r>/releases.atom."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise NetError("GitHub returned an unexpected page") from e
+    out = []
+    for entry in root.findall(f"{ATOM}entry"):
+        link = entry.find(f"{ATOM}link")
+        href = link.get("href", "") if link is not None else ""
+        tag = github_tag_in(href)
+        if not tag:
+            continue
+        out.append((tag, (entry.findtext(f"{ATOM}title") or "").strip(),
+                    (entry.findtext(f"{ATOM}updated") or "")[:10]))
+    return out
+
+
+_SIZE_RE = re.compile(r">\s*([\d.]+)\s*(bytes|Bytes|KB|MB|GB)\s*<")
+
+
+def parse_expanded_assets(owner: str, repo: str, html: str) -> list[Asset]:
+    """Assets from github.com/<o>/<r>/releases/expanded_assets/<tag>."""
+    prefix = f"/{owner}/{repo}/releases/download/".lower()
+    assets, seen = [], set()
+    for m in re.finditer(r'href="([^"]+)"', html):
+        href = m.group(1).replace("&amp;", "&")
+        path = urllib.parse.urlparse(href).path
+        if not path.lower().startswith(prefix) or path in seen:
+            continue
+        seen.add(path)
+        size = 0
+        sm = _SIZE_RE.search(html, m.end(), m.end() + 3000)
+        if sm:
+            mult = {"bytes": 1, "Bytes": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}[sm.group(2)]
+            size = int(float(sm.group(1)) * mult)
+        name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+        assets.append(Asset(name, urllib.parse.urljoin("https://github.com/", path), size))
+    return assets
+
+
+def load_release_assets(owner: str, repo: str, release: Release) -> Release:
+    """Fill in the assets of a release found through the web fallback."""
+    if release.loaded:
+        return release
+    _, html = fetch_text(f"https://github.com/{owner}/{repo}/releases/expanded_assets/"
+                         f"{urllib.parse.quote(release.tag)}")
+    release.assets = rank_assets(parse_expanded_assets(owner, repo, html))
+    release.loaded = True
+    return release
+
+
+def _releases_web(owner: str, repo: str, limit: int) -> list[Release]:
+    _, xml_text = fetch_text(f"https://github.com/{owner}/{repo}/releases.atom")
+    entries = parse_releases_atom(xml_text)[:limit]
+    releases = [Release(tag, title, bool(re.search(r"(alpha|beta|rc\d*|pre|nightly|dev)", tag, re.I)),
+                        date, [], _source_url(owner, repo, tag), loaded=False)
+                for tag, title, date in entries]
+    for rel in releases[:3]:
+        try:
+            load_release_assets(owner, repo, rel)
+        except NetError:
+            pass
+    if not releases:
+        releases.append(Release("HEAD", "Latest source code (no releases published)", False, "",
+                                [], _source_url(owner, repo, "HEAD")))
+    return releases
+
+
+def repo_info(owner: str, repo: str) -> dict:
+    """Description, stars, etc. Returns {} when GitHub can't tell us (e.g. rate limited)."""
+    try:
+        d = fetch_json(f"https://api.github.com/repos/{owner}/{repo}")
+    except RateLimited:
+        return {}
+    lic = (d.get("license") or {}).get("spdx_id") or ""
+    return {"full_name": d.get("full_name", f"{owner}/{repo}"),
+            "description": d.get("description") or "", "stars": d.get("stargazers_count", 0),
+            "language": d.get("language") or "", "license": "" if lic == "NOASSERTION" else lic,
+            "homepage": d.get("homepage") or "", "archived": bool(d.get("archived"))}
+
+
+def search_repos(query: str, limit: int = 15) -> list[dict]:
+    q = urllib.parse.quote(f"{query} in:name,description,topics")
+    data = fetch_json(f"https://api.github.com/search/repositories?q={q}&sort=stars&order=desc"
+                      f"&per_page={limit}")
+    return [{"owner": i["owner"]["login"], "repo": i["name"], "full_name": i["full_name"],
+             "description": i.get("description") or "", "stars": i.get("stargazers_count", 0),
+             "language": i.get("language") or "", "archived": bool(i.get("archived"))}
+            for i in data.get("items", [])]
+
+
+def human_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
+
+
+# --------------------------------------------------------------------------- checksums
+
+_HEX64 = re.compile(r"\b([a-fA-F0-9]{64})\b")
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_expected_sha256(asset: Asset, all_assets: list[Asset]) -> Optional[str]:
+    """Look for the asset's SHA-256 in GitHub's digest or a published checksum file."""
+    if asset.digest.lower().startswith("sha256:"):
+        return asset.digest.split(":", 1)[1].lower()
+    own = [a for a in all_assets if a.name.lower() in (
+        f"{asset.name.lower()}.sha256", f"{asset.name.lower()}.sha256sum",
+        f"{asset.name.lower()}.sha256.txt")]
+    shared = [a for a in all_assets if a is not asset and re.search(
+        r"(sha256|checksum|sha2)", a.name, re.I) and not a.name.lower().endswith((".sig", ".asc", ".pem", ".minisig"))]
+    for cand in own + shared:
+        try:
+            _, text = fetch_text(cand.url, limit=1024 * 1024)
+        except NetError:
+            continue
+        if cand in own:
+            m = _HEX64.search(text)
+            if m:
+                return m.group(1).lower()
+        for line in text.splitlines():
+            m = _HEX64.search(line)
+            if m and Path(line[m.end():].strip().lstrip("*").strip()).name == asset.name:
+                return m.group(1).lower()
+    return None
+
+
+def verify_download(path: Path, asset: Asset, all_assets: list[Asset]) -> Optional[str]:
+    """Return the verified hash, None if nothing to check against; raise on mismatch."""
+    expected = find_expected_sha256(asset, all_assets)
+    if not expected:
+        return None
+    actual = sha256_of(path)
+    if actual != expected:
+        path.unlink(missing_ok=True)
+        raise ChecksumMismatch(f"{asset.name} doesn't match its published checksum, so it was "
+                               "deleted. The download may be corrupted or tampered with – try "
+                               "again later.")
+    return actual
 
 
 # --------------------------------------------------------------------------- web pages

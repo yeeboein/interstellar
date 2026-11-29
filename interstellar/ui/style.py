@@ -84,6 +84,29 @@ window.interstellar headerbar button:hover { background-color: rgba(167,139,250,
 .hero-title { font-size: 24px; font-weight: 900; }
 .hero-sub { color: rgba(255,255,255,0.82); font-size: 13px; }
 
+.hero entry.hero-entry {
+    background-color: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28);
+    color: #ffffff; min-height: 44px; font-size: 14px;
+}
+.hero entry.hero-entry:focus { background-color: rgba(255,255,255,0.20); border-color: #ffffff; box-shadow: none; }
+.hero entry.hero-entry image { color: #ffffff; }
+window.interstellar .hero button.light {
+    background-image: none; background-color: #ffffff; border: none; padding: 8px 20px; min-height: 28px;
+}
+window.interstellar .hero button.light label, window.interstellar .hero button.light image { color: #6d28d9; font-weight: 800; }
+window.interstellar .hero button.light:hover { background-color: #f3e8ff; }
+window.interstellar button.chip {
+    background-color: @is_card; border: 1px solid @is_border; border-radius: 14px; padding: 12px 10px;
+}
+window.interstellar button.chip label { font-weight: 700; }
+window.interstellar button.chip:hover {
+    background-image: linear-gradient(135deg, rgba(139,92,246,0.35), rgba(217,70,239,0.2));
+    border-color: rgba(167,139,250,0.6);
+}
+window.interstellar button.big-install { padding: 12px 26px; }
+window.interstellar button.big-install label { font-size: 15px; }
+.repo-card { padding: 18px 20px; }
+
 /* ---------- cards ---------- */
 .card {
     background-color: @is_card; border-radius: 16px; border: 1px solid @is_border; padding: 16px;

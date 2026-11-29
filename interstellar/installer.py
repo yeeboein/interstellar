@@ -27,6 +27,15 @@ class InstallError(Exception):
 # --------------------------------------------------------------------------- helpers
 
 
+class NeedsTerminal(InstallError):
+    """Admin rights are needed but there's no graphical password prompt (pkexec)."""
+
+    def __init__(self, cmd: list[str]):
+        super().__init__("This step needs administrator rights. It will run in a terminal "
+                         "where you can type your password.")
+        self.cmd = cmd
+
+
 class NeedsScript(InstallError):
     """The archive ships its own installer script instead of a ready-to-run program."""
 
@@ -118,14 +127,16 @@ def run(cmd: list[str], log: LogCb, cwd: Optional[Path] = None, timeout: int = 1
     out = []
     assert proc.stdout is not None
     start = time.monotonic()
-    for line in proc.stdout:
-        line = line.rstrip()
-        out.append(line)
-        if line:
-            log(line)
-        if time.monotonic() - start > timeout:
-            proc.kill()
-            raise InstallError("Command took too long and was stopped")
+    with proc.stdout:
+        for line in proc.stdout:
+            line = line.rstrip()
+            out.append(line)
+            if line:
+                log(line)
+            if time.monotonic() - start > timeout:
+                proc.kill()
+                proc.wait()
+                raise InstallError("Command took too long and was stopped")
     code = proc.wait()
     if cmd[0] == "pkexec" and code in (126, 127):
         raise InstallError("Authorization was cancelled or refused")
@@ -139,8 +150,21 @@ def privileged(cmd: list[str]) -> list[str]:
         return cmd
     if shutil.which("pkexec"):
         return ["pkexec"] + cmd
-    raise InstallError("Installing system packages needs administrator rights, but 'pkexec' "
-                       "(polkit) is not installed.")
+    if shutil.which("sudo"):
+        raise NeedsTerminal(cmd)
+    raise InstallError("Installing system packages needs administrator rights, but neither "
+                       "'pkexec' nor 'sudo' is available.")
+
+
+def run_admin_in_terminal(cmd: list[str]) -> None:
+    term = find_terminal()
+    if term is None:
+        raise InstallError("No terminal program found. Run this yourself:\nsudo "
+                           + " ".join(shlex.quote(c) for c in cmd))
+    line = "sudo " + " ".join(shlex.quote(c) for c in cmd)
+    subprocess.Popen(term + ["bash", "-c", f"echo {shlex.quote('$ ' + line)}; {line}; echo; "
+                                           "read -r -p 'Finished. Press Enter to close…' _"],
+                     start_new_session=True)
 
 
 def _quote_exec(arg: str) -> str:
@@ -155,8 +179,19 @@ def _desktop_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
 
 
+def _exec_line(exec_path: Path, args=(), env: Optional[dict] = None) -> str:
+    parts = []
+    if env:
+        parts.append("env")
+        parts += [f"{k}={_quote_exec(v)}" for k, v in env.items()]
+    parts.append(_quote_exec(str(exec_path)))
+    parts += [_quote_exec(a) for a in args]
+    return " ".join(parts) + " %U"
+
+
 def write_desktop_entry(slug: str, name: str, exec_path: Path, icon: Optional[str],
-                        comment: str = "", terminal: bool = False) -> Path:
+                        comment: str = "", terminal: bool = False, args=(),
+                        env: Optional[dict] = None) -> Path:
     paths.desktop_dir().mkdir(parents=True, exist_ok=True)
     target = paths.desktop_dir() / f"interstellar-{slug}.desktop"
     lines = [
@@ -164,7 +199,7 @@ def write_desktop_entry(slug: str, name: str, exec_path: Path, icon: Optional[st
         "Type=Application",
         f"Name={_desktop_escape(name)}",
         f"Comment={_desktop_escape(comment or 'Installed with Interstellar')}",
-        f"Exec={_quote_exec(str(exec_path))} %U",
+        f"Exec={_exec_line(exec_path, args, env)}",
         f"Icon={_desktop_escape(icon or 'application-x-executable')}",
         f"Terminal={'true' if terminal else 'false'}",
         "Categories=Utility;",
@@ -177,9 +212,80 @@ def write_desktop_entry(slug: str, name: str, exec_path: Path, icon: Optional[st
 
 
 def _refresh_desktop_db() -> None:
+    """Make the new menu entry show up straight away on GNOME, KDE, Xfce, Cinnamon…"""
     if shutil.which("update-desktop-database"):
         subprocess.run(["update-desktop-database", str(paths.desktop_dir())],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    hicolor = paths.icon_dir().parent.parent
+    if hicolor.is_dir():
+        try:
+            os.utime(hicolor)  # icon themes watch the folder's timestamp
+        except OSError:
+            pass
+        if shutil.which("gtk-update-icon-cache"):
+            subprocess.run(["gtk-update-icon-cache", "-q", "-t", "-f", str(hicolor)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    for prog in ("kbuildsycoca6", "kbuildsycoca5"):  # KDE caches its menu
+        if shutil.which(prog):
+            subprocess.Popen([prog], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            break
+
+
+PATH_MARK = "# Added by Interstellar"
+
+
+def ensure_path(log: LogCb) -> None:
+    """Make sure ~/.local/bin is on PATH so installed commands work in a terminal."""
+    bindir = str(paths.bin_dir())
+    if bindir in os.environ.get("PATH", "").split(os.pathsep):
+        return
+    home = Path.home()
+    rcs = [home / f for f in (".zshrc", ".bashrc") if (home / f).exists()] or [home / ".profile"]
+    changed = []
+    for rc in rcs:
+        try:
+            text = rc.read_text(errors="replace") if rc.exists() else ""
+        except OSError:
+            continue
+        if ".local/bin" in text:
+            continue
+        with open(rc, "a") as fh:
+            fh.write(f'\n{PATH_MARK}: run programs installed in ~/.local/bin\n'
+                     'export PATH="$HOME/.local/bin:$PATH"\n')
+        changed.append(rc.name)
+    if changed:
+        log(f"Added ~/.local/bin to your PATH in {', '.join(changed)} "
+            "(open a new terminal to use the commands)")
+
+
+def _userns_restricted() -> bool:
+    """Ubuntu 24.04+ blocks the sandbox Electron/Chromium apps use unless they're set up."""
+    for f, bad in (("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
+                   ("/proc/sys/kernel/unprivileged_userns_clone", "0")):
+        try:
+            if Path(f).read_text().strip() == bad:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _has_libfuse2() -> bool:
+    try:
+        out = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    if "libfuse.so.2" in out:
+        return True
+    return any(Path(d, "libfuse.so.2").exists() for d in
+               ("/usr/lib", "/usr/lib64", "/lib", "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu", "/lib/x86_64-linux-gnu"))
+
+
+def appimage_can_mount() -> bool:
+    return Path("/dev/fuse").exists() and _has_libfuse2() and bool(
+        shutil.which("fusermount") or shutil.which("fusermount3"))
 
 
 def _install_icon(src: Path, slug: str) -> Optional[str]:
@@ -193,16 +299,27 @@ def _install_icon(src: Path, slug: str) -> Optional[str]:
     return str(dest)
 
 
-def _link_bin(slug: str, target: Path, log: LogCb) -> Optional[Path]:
+WRAPPER_MARK = "# interstellar-wrapper"
+
+
+def _link_bin(slug: str, target: Path, log: LogCb, args=(), env: Optional[dict] = None) -> Optional[Path]:
     paths.bin_dir().mkdir(parents=True, exist_ok=True)
     link = paths.bin_dir() / slug
     if link.exists() or link.is_symlink():
-        if link.is_symlink() and _managed(Path(os.readlink(link))):
+        ours = (link.is_symlink() and _managed(Path(os.readlink(link)))) or (
+            link.is_file() and WRAPPER_MARK in link.read_text(errors="replace")[:200])
+        if ours:
             link.unlink()
         else:
             log(f"Note: {link} already exists, not creating a command-line shortcut")
             return None
-    link.symlink_to(target)
+    if args or env:
+        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in (env or {}).items())
+        cmd = " ".join(shlex.quote(x) for x in [str(target), *args])
+        link.write_text(f"#!/bin/sh\n{WRAPPER_MARK}\nexec {'env ' + envs + ' ' if envs else ''}{cmd} \"$@\"\n")
+        link.chmod(0o755)
+    else:
+        link.symlink_to(target)
     log(f"Command-line shortcut: {link}")
     return link
 
@@ -215,6 +332,8 @@ def _managed(p: Path) -> bool:
         return False
     roots = [paths.apps_dir(), paths.appimage_dir(), paths.bin_dir(), paths.desktop_dir(),
              paths.icon_dir().parent.parent]
+    if not p.is_dir() or p.is_symlink():  # single files built from source live in ~/.local
+        roots.append(Path.home() / ".local")
     for root in roots:
         root = root.resolve() if root.exists() else root
         if rp != root and root in rp.parents:
@@ -273,7 +392,9 @@ def install(path: Path, log: LogCb, name: Optional[str] = None, source: str = ""
         raise InstallError(f"Don't know how to install {path.name}. "
                            "Try 'Download only' and open it yourself.")
     handler(path, rec, log, progress)
-    log(f"✔ {name} installed")
+    if any(f.startswith(str(paths.bin_dir())) for f in rec["files"]):
+        ensure_path(log)
+    log(f"✔ {rec['name']} installed")
     return _add_record(rec)
 
 
@@ -282,7 +403,8 @@ def _appimage_metadata(appimage: Path, slug: str, log: LogCb) -> tuple[Optional[
     with tempfile.TemporaryDirectory() as tmp:
         tmpd = Path(tmp)
         try:
-            for pattern in ("*.desktop", ".DirIcon", "*.png", "*.svg"):
+            for pattern in ("*.desktop", ".DirIcon", "*.png", "*.svg", "chrome-sandbox",
+                            "resources/app.asar"):
                 subprocess.run([str(appimage), "--appimage-extract", pattern], cwd=tmpd,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
                                check=False)
@@ -291,6 +413,8 @@ def _appimage_metadata(appimage: Path, slug: str, log: LogCb) -> tuple[Optional[
         root = tmpd / "squashfs-root"
         if not root.is_dir():
             return None, None
+        if (root / "chrome-sandbox").exists() or (root / "resources" / "app.asar").exists():
+            appimage_flags["electron"] = True
         app_name, icon_name = None, None
         desktops = sorted(root.glob("*.desktop"))
         if desktops:
@@ -321,7 +445,11 @@ def _appimage_metadata(appimage: Path, slug: str, log: LogCb) -> tuple[Optional[
         return app_name, icon
 
 
+appimage_flags: dict = {}
+
+
 def _install_appimage(path: Path, rec: dict, log: LogCb, progress) -> None:
+    appimage_flags.clear()
     dest_dir = paths.appimage_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{rec['slug']}.AppImage"
@@ -334,13 +462,20 @@ def _install_appimage(path: Path, rec: dict, log: LogCb, progress) -> None:
         rec["name"] = real_name
     if icon:
         rec["files"].append(icon)
-    desktop = write_desktop_entry(rec["slug"], rec["name"], dest, icon)
-    link = _link_bin(rec["slug"], dest, log)
+    env, args = {}, []
+    if not appimage_can_mount():
+        # Without FUSE an AppImage can't mount itself; this makes it unpack and run instead.
+        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        log("FUSE isn't available, so the app will unpack itself when it starts "
+            "(works everywhere, starts a bit slower)")
+    if appimage_flags.get("electron") and _userns_restricted():
+        args.append("--no-sandbox")
+        log("Electron app on a system that restricts its sandbox: launching with --no-sandbox")
+    desktop = write_desktop_entry(rec["slug"], rec["name"], dest, icon, args=args, env=env)
+    link = _link_bin(rec["slug"], dest, log, args, env)
     rec["files"] += [str(dest), str(desktop)] + ([str(link)] if link else [])
     rec["exec"] = str(dest)
     rec["desktop_id"] = desktop.name
-    if not Path("/dev/fuse").exists():
-        log("Tip: if the app doesn't start, install FUSE (e.g. 'sudo apt install libfuse2').")
 
 
 def _install_binary(path: Path, rec: dict, log: LogCb, progress) -> None:
@@ -375,6 +510,9 @@ def find_executables(root: Path, max_depth: int = 4) -> list[Path]:
             if p.is_symlink() or ".so" in fn or fn.endswith((".py", ".txt", ".md", ".json")):
                 continue
             if archive.is_executable_file(p) and (_is_elf(p) or _has_shebang(p)):
+                found.append(p)
+            elif "." not in fn and p.is_file() and _is_elf(p):
+                p.chmod(0o755)  # zips often lose the "executable" permission
                 found.append(p)
     return found
 
@@ -531,8 +669,12 @@ def _install_archive(path: Path, rec: dict, log: LogCb, progress) -> None:
     if icon:
         rec["files"].append(icon)
     terminal = not _looks_graphical(main)
-    desktop = write_desktop_entry(rec["slug"], rec["name"], main, icon, terminal=terminal)
-    link = _link_bin(rec["slug"], main, log)
+    args = []
+    if (main.parent / "chrome-sandbox").exists() and _userns_restricted():
+        args.append("--no-sandbox")
+        log("Electron app on a system that restricts its sandbox: launching with --no-sandbox")
+    desktop = write_desktop_entry(rec["slug"], rec["name"], main, icon, terminal=terminal, args=args)
+    link = _link_bin(rec["slug"], main, log, args)
     rec["files"] += [str(desktop)] + ([str(link)] if link else [])
     rec["exec"] = str(main)
     rec["desktop_id"] = desktop.name
@@ -564,7 +706,8 @@ def _install_deb(path: Path, rec: dict, log: LogCb, progress) -> None:
         pkg = subprocess.run(["dpkg-deb", "-f", str(path), "Package"], capture_output=True,
                              text=True).stdout.strip() or None
     if shutil.which("apt-get"):
-        run(privileged(["apt-get", "install", "-y", str(path)]), log)
+        run(privileged(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y",
+                        "-o", "DPkg::Lock::Timeout=120", str(path)]), log)
     elif shutil.which("dpkg"):
         run(privileged(["dpkg", "-i", str(path)]), log)
     else:
@@ -682,6 +825,14 @@ def uninstall(rec: dict, log: LogCb) -> None:
         run(["flatpak", "uninstall", "--user", "-y", "--noninteractive", pkg], log)
     elif kind == "snap" and pkg:
         run(privileged(["snap", "remove", pkg]), log)
+    elif kind == "source":
+        from interstellar import builder
+        cmd = builder.uninstall_commands(rec)
+        if cmd and shutil.which(cmd[0], path=builder.build_env()["PATH"]):
+            log("$ " + " ".join(cmd))
+            subprocess.run(cmd, env=builder.build_env(), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
+    dir_roots = [r.resolve() for r in (paths.apps_dir(), paths.appimage_dir())]
     for f in rec.get("files", []):
         p = Path(f)
         if not (p.exists() or p.is_symlink()):
@@ -690,6 +841,9 @@ def uninstall(rec: dict, log: LogCb) -> None:
             log(f"Skipping {p} (outside Interstellar's folders)")
             continue
         if p.is_dir() and not p.is_symlink():
+            if not any(r in p.resolve().parents for r in dir_roots):
+                log(f"Skipping folder {p}")
+                continue
             shutil.rmtree(p)
         else:
             p.unlink()

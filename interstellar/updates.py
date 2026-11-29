@@ -48,10 +48,16 @@ def check_record(rec: dict) -> Optional[Update]:
     if not repo or "github.com" not in (rec.get("source") or ""):
         return None
     releases = net.github_releases(*repo, limit=10)
-    latest = next((r for r in releases if not r.prerelease and r.assets), None)
+    built = rec.get("kind") == "source"
+    latest = next((r for r in releases if not r.prerelease and (r.assets or built)
+                   and r.tag != "HEAD"), None)
     if latest is None or not is_newer(latest.tag, rec.get("version", "")):
         return None
-    asset = pick_asset(latest.assets, rec)
+    if not latest.loaded:
+        net.load_release_assets(*repo, latest)
+    asset = None if built else pick_asset(latest.assets, rec)
+    if asset is None and built and latest.source_url:
+        asset = net.Asset(f"Source code ({latest.tag}).tar.gz", latest.source_url, 0, -10, "Tar archive")
     if asset is None:
         return None
     return Update(rec["id"], rec.get("name", ""), rec.get("version", ""), latest.tag, asset,
@@ -98,6 +104,8 @@ def _save_state(update: dict) -> None:
     state.update(update)
     f = _state_file()
     f.parent.mkdir(parents=True, exist_ok=True)
+    f.touch(mode=0o600, exist_ok=True)
+    f.chmod(0o600)  # may contain a GitHub token
     f.write_text(json.dumps(state, indent=2))
 
 

@@ -10,11 +10,24 @@ figure out which binary to run, make a menu shortcut". Paste a link, click **Ins
 | Tab | What it does |
 | --- | --- |
 | **Archives** | Open `.tar.gz`, `.gz.tar`, `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.zip` (and plain `.gz`/`.xz`/`.bz2`). Browse the contents, **Extract Here**, **Extract To…**, or **Install as App**. Drag & drop supported. |
-| **GitHub** | Paste `owner/repo` or any `github.com` link. Interstellar lists the releases and **automatically recommends the right file for your CPU and distro** (★), skipping Windows/macOS builds and checksum files. |
+| **GitHub** | **Search by name** ("obsidian", "neovim") or paste any GitHub link. Interstellar shows the project, **recommends the right file for your CPU and distro** (★), checks its **SHA-256 checksum**, and installs it in one click. Projects with no Linux download are **built from source automatically**. |
 | **Website** | Paste a direct download link *or* a download page – Interstellar scans the page for installable files (AppImage, .deb, .rpm, tarballs, …) and ranks them. |
 | **Installed** | Everything you installed with Interstellar: **Open**, show files, **Update** or **Uninstall** cleanly. |
 | **Update Apps** | Checks your GitHub apps for new releases (automatically, too) and updates them one by one or all at once. |
 | **Settings** | **Update Interstellar** itself, toggle automatic checks and the right-click menu option, or **Uninstall Interstellar**. |
+
+### It runs the commands for you
+
+- **Build from source:** Rust (cargo), Go, CMake, Meson, configure/make, Makefile, Python (pipx)
+  and Node (npm) projects are built and installed into `~/.local`. Missing build tools – and
+  missing libraries the build asks for – are installed for you after one password prompt.
+- **System packages:** `.deb`/`.rpm` installs wait for a busy package manager instead of failing,
+  and if there's no graphical password prompt, Interstellar opens a terminal with the exact
+  `sudo` command.
+- **Things that usually break:** AppImages run even without FUSE, Electron apps work on Ubuntu
+  24.04+'s sandbox restrictions, programs extracted from .zip files get their run permission back,
+  and `~/.local/bin` is added to your PATH (zsh and bash) so installed commands just work.
+- **Menus refresh instantly** on GNOME, KDE, Xfce and Cinnamon – no need to log out.
 
 ### Right-click "Install with Interstellar"
 
@@ -84,10 +97,9 @@ AppImages, `.deb` and `.rpm` files.
 
 ## Tips
 
-- **GitHub rate limits:** GitHub allows 60 anonymous API requests per hour. If you hit the limit, set a
-  token: `export GITHUB_TOKEN=ghp_…` before starting Interstellar.
-- **Source-code-only projects** can't be installed automatically; Interstellar tells you and offers
-  "Download Only" instead.
+- **GitHub limits:** GitHub allows 60 anonymous lookups per hour. When that runs out Interstellar
+  switches to GitHub's public pages automatically; for searching, add a free token (no
+  permissions needed) in **Settings → GitHub token**.
 - Files are downloaded to `~/.cache/interstellar/downloads` for installs, or `~/Downloads` for
   "Download Only".
 
@@ -96,7 +108,9 @@ AppImages, `.deb` and `.rpm` files.
 - Archives are extracted with path-traversal protection (no `../` or absolute paths, no device files,
   no links pointing outside the destination).
 - Uninstall only ever deletes files inside Interstellar's own folders.
-- Installer scripts are never run without asking you first. Only install software from sources you trust.
+- Downloads from GitHub are checked against published SHA-256 checksums when available.
+- Installer scripts and source builds never run without asking you first. Only install software
+  from sources you trust.
 
 ## Development
 

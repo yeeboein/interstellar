@@ -15,8 +15,8 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from interstellar import (APP_NAME, __author__, __version__, archive, installer,  # noqa: E402
-                          integration, net, paths, selfupdate, updates)
+from interstellar import (APP_NAME, __author__, __version__, archive, builder,  # noqa: E402
+                          installer, integration, net, paths, selfupdate, updates)
 from interstellar.ui.style import CSS  # noqa: E402
 
 KNOWN_ERRORS = (net.NetError, installer.InstallError, archive.ArchiveError, net.Cancelled,
@@ -259,9 +259,12 @@ class AssetPanel(Gtk.Box):
         return row.asset if row else None
 
     def update_buttons(self) -> None:
-        ok = self.selected() is not None and not self.win.busy
+        a = self.selected()
+        ok = a is not None and not self.win.busy
         self.install_btn.set_sensitive(ok)
         self.download_btn.set_sensitive(ok)
+        self.install_btn.text_label.set_text(
+            "Build & Install" if a is not None and a.name.startswith("Source code") else "Install")
 
     def _install(self) -> None:
         a = self.selected()
@@ -563,35 +566,117 @@ class MainWindow(Gtk.ApplicationWindow):
         page.pack_start(self.open_stack, True, True, 0)
         return page
 
+    POPULAR = [("Obsidian", "obsidianmd/obsidian-releases"), ("LocalSend", "localsend/localsend"),
+               ("Neovim", "neovim/neovim"), ("Zed", "zed-industries/zed"),
+               ("Heroic Games", "Heroic-Games-Launcher/HeroicGamesLauncher"),
+               ("Joplin", "laurent22/joplin"), ("LazyGit", "jesseduffield/lazygit"),
+               ("ripgrep", "BurntSushi/ripgrep"), ("bat", "sharkdp/bat"),
+               ("Bitwarden", "bitwarden/clients"), ("Ollama", "ollama/ollama"),
+               ("Kdenlive", "KDE/kdenlive")]
+
     def _build_github_page(self) -> Gtk.Widget:
-        page = self._page("Install from GitHub",
-                          "Paste a repository – Interstellar finds the latest release and picks "
-                          "the right file for your computer.",
-                          ("system-software-install-symbolic", "emblem-downloads-symbolic"))
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        page.set_border_width(24)
+        hero = css_box(Gtk.Orientation.VERTICAL, 12, "hero")
+        top = Gtk.Box(spacing=14)
+        img = Gtk.Image.new_from_icon_name(icon("system-software-install-symbolic", "emblem-downloads-symbolic"),
+                                           Gtk.IconSize.DIALOG)
+        img.set_pixel_size(34)
+        top.pack_start(img, False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        titles.pack_start(label("Install from GitHub", "hero-title"), False, False, 0)
+        titles.pack_start(label("Search for an app by name, or paste any GitHub link – Interstellar "
+                                "picks the right file and installs it.", "hero-sub", wrap=True), False, False, 0)
+        top.pack_start(titles, True, True, 0)
+        hero.pack_start(top, False, False, 0)
         row = Gtk.Box(spacing=10)
-        self.gh_entry = Gtk.Entry(placeholder_text="owner/repo  or  https://github.com/owner/repo",
+        self.gh_entry = Gtk.Entry(placeholder_text="Search apps (e.g. obsidian)  or paste a GitHub link",
                                   hexpand=True)
+        self.gh_entry.get_style_context().add_class("hero-entry")
         self.gh_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         self.gh_entry.connect("activate", lambda *_: self.github_search())
-        self.gh_btn = button("Find Releases", "system-search-symbolic", "primary")
+        self.gh_btn = button("Search", "system-search-symbolic", "light")
         self.gh_btn.connect("clicked", lambda *_: self.github_search())
         row.pack_start(self.gh_entry, True, True, 0)
         row.pack_start(self.gh_btn, False, False, 0)
-        page.pack_start(row, False, False, 0)
+        hero.pack_start(row, False, False, 0)
+        page.pack_start(hero, False, False, 0)
+
+        self.gh_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                  transition_duration=160)
+        # home: popular apps
+        home = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        home.pack_start(label("Popular apps", "card-title"), False, False, 0)
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6,
+                           column_spacing=8, row_spacing=8, homogeneous=True)
+        for title, repo in self.POPULAR:
+            chip = button(title, None, "chip")
+            chip.set_tooltip_text(repo)
+            chip.connect("clicked", lambda _b, r=repo: self.github_search(r))
+            flow.add(chip)
+        home.pack_start(flow, False, False, 0)
+        tips = label("Tips:  paste a release link (…/releases/tag/v1.2) to get that exact version  ·  "
+                     "paste a download link to install that file  ·  projects without a Linux "
+                     "download can be built from source automatically.", "faint", wrap=True)
+        tips.set_margin_top(10)
+        home.pack_start(tips, False, False, 0)
+        self.gh_stack.add_named(scrolled(home), "home")
+
+        # search results
+        results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.gh_results_title = label("", "dim")
+        results.pack_start(self.gh_results_title, False, False, 0)
+        self.gh_results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.gh_results.get_style_context().add_class("cards")
+        self.gh_results.connect("row-activated", lambda _l, row: self.open_repo(*row.repo))
+        results.pack_start(scrolled(self.gh_results), True, True, 0)
+        self.gh_stack.add_named(results, "results")
+
+        # one repository
+        repo_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = css_box(Gtk.Orientation.HORIZONTAL, 16, "card", "repo-card")
+        self.gh_back = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        self.gh_back.get_style_context().add_class("flat-icon")
+        self.gh_back.set_valign(Gtk.Align.START)
+        self.gh_back.set_tooltip_text("Back to search results")
+        self.gh_back.connect("clicked", lambda *_: self.gh_stack.set_visible_child_name("results"))
+        self.gh_back.set_no_show_all(True)
+        card.pack_start(self.gh_back, False, False, 0)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        self.gh_title = label("", "big-title", ellipsize=True)
+        self.gh_desc = label("", "dim", wrap=True)
+        self.gh_meta = label("", "faint")
+        for w in (self.gh_title, self.gh_desc, self.gh_meta):
+            info.pack_start(w, False, False, 0)
+        card.pack_start(info, True, True, 0)
+        act = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.gh_install_btn = button("Install", icon("system-software-install-symbolic", "list-add-symbolic"),
+                                     "primary", "big-install")
+        self.gh_install_btn.connect("clicked", lambda *_: self._gh_main_action())
+        self.gh_install_note = label("", "faint", xalign=0.5)
+        self.gh_install_note.set_max_width_chars(34)
+        self.gh_install_note.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        act.pack_start(self.gh_install_btn, False, False, 0)
+        act.pack_start(self.gh_install_note, False, False, 0)
+        card.pack_end(act, False, False, 0)
+        repo_view.pack_start(card, False, False, 0)
 
         self.gh_rel_row = Gtk.Box(spacing=10)
-        self.gh_rel_row.pack_start(label("Release", "dim"), False, False, 0)
+        self.gh_rel_row.pack_start(label("Version", "dim"), False, False, 0)
         self.gh_releases = Gtk.ComboBoxText(hexpand=True)
         self.gh_releases.connect("changed", self._on_release_changed)
         self.gh_rel_row.pack_start(self.gh_releases, True, True, 0)
-        self.gh_rel_row.set_no_show_all(True)
-        page.pack_start(self.gh_rel_row, False, False, 0)
+        repo_view.pack_start(self.gh_rel_row, False, False, 0)
+        repo_view.pack_start(label("All downloads", "card-title"), False, False, 0)
         self.gh_panel = AssetPanel(self)
-        self.gh_panel.set_placeholder("Search for a repository to see its downloads.\n\n"
-                                      "Try:  neovim/neovim   ·   obsidianmd/obsidian-releases")
-        page.pack_start(self.gh_panel, True, True, 0)
+        self.gh_panel.set_placeholder("This version has no downloadable files.")
+        repo_view.pack_start(self.gh_panel, True, True, 0)
+        self.gh_stack.add_named(repo_view, "repo")
+        page.pack_start(self.gh_stack, True, True, 0)
+
         self.gh_data: list[net.Release] = []
         self.gh_repo: tuple[str, str] = ("", "")
+        self.gh_action: Optional[Callable] = None
         return page
 
     def _build_web_page(self) -> Gtk.Widget:
@@ -705,6 +790,20 @@ class MainWindow(Gtk.ApplicationWindow):
             "Check for Interstellar updates automatically",
             "Get notified when a new version of Interstellar is out.",
             self._switch("auto_check_self", True)), False, False, 0)
+        tok_box = Gtk.Box(spacing=8)
+        self.token_entry = Gtk.Entry(visibility=False, width_chars=28,
+                                     placeholder_text="Paste token (optional)")
+        if net.github_token():
+            self.token_entry.set_text(net.github_token())
+        save_tok = button("Save")
+        save_tok.connect("clicked", lambda *_: self._save_token())
+        tok_box.pack_start(self.token_entry, False, False, 0)
+        tok_box.pack_start(save_tok, False, False, 0)
+        prefs.pack_start(self._settings_row(
+            "GitHub token",
+            "Optional. Lifts GitHub's limit of 60 lookups per hour. Create one for free on GitHub "
+            "under Settings → Developer settings → Personal access tokens – it needs no permissions.",
+            tok_box), False, False, 0)
         fm = Gtk.Switch(active=integration.is_installed())
         fm.connect("notify::active", self._on_integration_toggled)
         prefs.pack_start(self._settings_row(
@@ -788,6 +887,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.update_all_btn.set_sensitive(bool(self.available_updates))
         self.gh_panel.update_buttons()
         self.web_panel.update_buttons()
+        self.gh_install_btn.set_sensitive(not busy and self.gh_action is not None)
 
     def set_progress(self, fraction: Optional[float], text: str = "") -> bool:
         self.progress.show()
@@ -846,6 +946,25 @@ class MainWindow(Gtk.ApplicationWindow):
                     installer.run_script_in_terminal(exc.script)
                 except (installer.InstallError, OSError) as e:
                     self.fail(e, "Could not run the installer")
+            return False
+        if isinstance(exc, installer.NeedsTerminal):
+            self.set_busy(False, "Waiting for the terminal")
+            if self.ask("Your password is needed", str(exc) + "\n\nCommand: sudo "
+                        + " ".join(exc.cmd), "Open Terminal"):
+                try:
+                    installer.run_admin_in_terminal(exc.cmd)
+                    self.toast("Finish the installation in the terminal window")
+                except installer.InstallError as e:
+                    self.fail(e, "Could not open a terminal")
+            return False
+        if isinstance(exc, net.RateLimited):
+            self.set_busy(False, "GitHub limit reached")
+            self.log(f"✖ {exc}")
+            if self.ask("GitHub is busy", str(exc) + "\n\nA token is free and takes a minute to "
+                        "create: GitHub → Settings → Developer settings → Personal access tokens "
+                        "(no permissions needed).", "Add Token"):
+                self.show_page("settings")
+                self.token_entry.grab_focus()
             return False
         self.set_busy(False, f"{title}: {exc}")
         self.log(f"✖ {exc}")
@@ -1066,11 +1185,24 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def download_and_install(self, asset: net.Asset, meta: dict) -> None:
         if asset.name.startswith("Source code"):
-            self.fail(installer.InstallError(
-                "This project publishes only source code, which has to be built before it can "
-                "be installed. Use “Download Only” to get it."), "Can't install source code")
+            self.build_from_source(asset, meta)
             return
-        self._download(asset, paths.download_dir(), lambda p: self.install_local(p, dict(meta)))
+        meta = dict(meta)
+        all_assets = meta.pop("all_assets", None) or [asset]
+
+        def downloaded(path: Path):
+            self.set_busy(True, "Checking the download…")
+
+            def verified(digest):
+                self.set_busy(False)
+                self.log("✔ Checksum verified (SHA-256 matches the published one)" if digest
+                         else "No checksum was published for this file")
+                self.install_local(path, meta)
+
+            in_background(lambda: net.verify_download(path, asset, all_assets), verified,
+                          lambda e: self.fail(e, "Download check failed"))
+
+        self._download(asset, paths.download_dir(), downloaded)
 
     def download_only(self, asset: net.Asset) -> None:
         def after(path: Path):
@@ -1088,50 +1220,260 @@ class MainWindow(Gtk.ApplicationWindow):
     def github_search(self, text: Optional[str] = None) -> None:
         if text is not None:
             self.gh_entry.set_text(text)
-        repo = net.parse_github(self.gh_entry.get_text())
-        if not repo:
-            self.fail(net.NetError("Enter a repository like “owner/name” or a github.com link."),
-                      "Not a GitHub repository")
+        raw = self.gh_entry.get_text().strip()
+        if not raw or self.busy:
             return
         self.show_page("github")
-        self.set_busy(True, f"Looking up {repo[0]}/{repo[1]} on GitHub…")
-        self.gh_repo = repo
-        in_background(lambda: net.github_releases(*repo), self._show_releases,
-                      lambda e: self.fail(e, "Could not get releases"))
+        if net.is_github_asset_url(raw):
+            url = net.normalize_url(raw)
+            repo = net.parse_github(url) or ("", "")
+            name = net.urllib.parse.unquote(url.rsplit("/", 1)[-1])
+            tag = net.urllib.parse.unquote(url.split("/releases/download/")[1].split("/")[0])
+            self.download_and_install(net.rank_assets([net.Asset(name, url)])[0],
+                                      {"name": self._pretty_name(*repo) if repo[0] else None,
+                                       "source": f"https://github.com/{repo[0]}/{repo[1]}",
+                                       "version": tag})
+            return
+        repo = net.parse_github(raw)
+        if repo and "/" in raw:
+            self.gh_back.hide()
+            self.open_repo(*repo, tag=net.github_tag_in(raw))
+            return
+        self.search_github(raw)
 
-    def _show_releases(self, releases: list[net.Release]) -> None:
+    def search_github(self, query: str) -> None:
+        self.set_busy(True, f"Searching GitHub for “{query}”…")
+
+        def done(items):
+            self.set_busy(False, f"Found {plural(len(items), 'project')}")
+            for child in self.gh_results.get_children():
+                self.gh_results.remove(child)
+            for it in items:
+                self.gh_results.add(self._repo_row(it))
+            self.gh_results.show_all()
+            self.gh_results_title.set_text(f"Results for “{query}” – pick a project:" if items else
+                                           f"Nothing found for “{query}”. Try another name.")
+            self.gh_stack.set_visible_child_name("results")
+
+        in_background(lambda: net.search_repos(query), done,
+                      lambda e: self.fail(e, "Search failed"))
+
+    def _repo_row(self, it: dict) -> Gtk.Widget:
+        row = Gtk.ListBoxRow()
+        row.repo = (it["owner"], it["repo"])
+        box = Gtk.Box(spacing=14)
+        box.set_border_width(12)
+        box.pack_start(kind_badge("Tar archive"), False, False, 0)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+        text.pack_start(label(it["full_name"], "row-title", ellipsize=True), False, False, 0)
+        if it["description"]:
+            d = label(it["description"], "row-sub", wrap=True)
+            d.set_lines(2)
+            d.set_ellipsize(Pango.EllipsizeMode.END)
+            text.pack_start(d, False, False, 0)
+        box.pack_start(text, True, True, 0)
+        box.pack_end(pill(f"★ {net.human_count(it['stars'])}"), False, False, 0)
+        if it.get("language"):
+            box.pack_end(pill(it["language"]), False, False, 0)
+        row.add(box)
+        return row
+
+    @staticmethod
+    def _pretty_name(owner: str, repo: str) -> str:
+        name = net.re.sub(r"[-_.]?(releases?|desktop|app|linux)$", "", repo, flags=net.re.I) or owner
+        name = name.replace("-", " ").replace("_", " ")
+        return name if any(c.isupper() for c in name) else name.title()
+
+    def open_repo(self, owner: str, repo: str, tag: Optional[str] = None) -> None:
+        if self.busy:
+            return
+        if self.gh_stack.get_visible_child_name() == "results":
+            self.gh_back.show()
+        self.set_busy(True, f"Looking up {owner}/{repo} on GitHub…")
+        self.gh_repo = (owner, repo)
+
+        def work():
+            releases = net.github_releases(owner, repo)
+            try:
+                info = net.repo_info(owner, repo)
+            except net.NetError:
+                info = {}
+            return info, releases
+
+        in_background(work, lambda r: self._show_repo(*r, tag=tag),
+                      lambda e: self.fail(e, "Could not open that project"))
+
+    def _show_repo(self, info: dict, releases: list[net.Release], tag: Optional[str] = None) -> None:
+        owner, repo = self.gh_repo
+        self.gh_title.set_text(info.get("full_name") or f"{owner}/{repo}")
+        self.gh_desc.set_text(info.get("description") or "")
+        self.gh_desc.set_visible(bool(info.get("description")))
+        bits = []
+        if info.get("stars"):
+            bits.append(f"★ {net.human_count(info['stars'])}")
+        for k in ("language", "license"):
+            if info.get(k):
+                bits.append(info[k])
+        if info.get("archived"):
+            bits.append("archived – no longer maintained")
+        self.gh_meta.set_text("  ·  ".join(bits) or f"github.com/{owner}/{repo}")
         self.gh_data = releases
         self.gh_releases.remove_all()
         for r in releases:
             self.gh_releases.append_text(r.label + (f"   ·   {r.published}" if r.published else ""))
-        self.gh_rel_row.set_no_show_all(False)
-        self.gh_rel_row.show_all()
-        best = next((i for i, r in enumerate(releases) if not r.prerelease and r.assets), 0)
-        self.gh_releases.set_active(best)
-        self.set_busy(False, f"Found {plural(len(releases), 'release')} for {'/'.join(self.gh_repo)}")
+        idx = next((i for i, r in enumerate(releases) if tag and r.tag == tag), None)
+        if idx is None:
+            idx = next((i for i, r in enumerate(releases) if not r.prerelease and r.assets), 0)
+        self.gh_stack.set_visible_child_name("repo")
+        self.set_busy(False, f"{owner}/{repo}: {plural(len(releases), 'version')}")
+        self.gh_releases.set_active(idx)
 
     def _on_release_changed(self, combo: Gtk.ComboBoxText) -> None:
         i = combo.get_active()
         if i < 0 or i >= len(self.gh_data):
             return
         rel = self.gh_data[i]
-        assets = list(rel.assets)
-        if rel.source_url:
-            assets.append(net.Asset(f"Source code ({rel.tag}).tar.gz", rel.source_url, 0, -10,
-                                    "Tar archive"))
+        if not rel.loaded:
+            self.set_busy(True, f"Loading files for {rel.tag}…")
+
+            def loaded(_):
+                self.set_busy(False, "")
+                self._on_release_changed(combo)
+
+            in_background(lambda: net.load_release_assets(*self.gh_repo, rel), loaded,
+                          lambda e: self.fail(e, "Could not load that version"))
+            return
         owner, repo = self.gh_repo
-        name = net.re.sub(r"[-_.]?(releases?|desktop|app)$", "", repo, flags=net.re.I) or owner
-        meta = {"name": name.replace("-", " ").replace("_", " ").title(),
-                "source": f"https://github.com/{owner}/{repo}", "version": rel.tag}
+        meta = {"name": self._pretty_name(owner, repo), "source": f"https://github.com/{owner}/{repo}",
+                "version": rel.tag, "all_assets": list(rel.assets)}
+        assets = list(rel.assets)
+        source = None
+        if rel.source_url:
+            source = net.Asset(f"Source code ({rel.tag}).tar.gz", rel.source_url, 0, -10, "Tar archive")
+            assets.append(source)
         self.gh_panel.set_assets(assets, meta)
-        if not rel.assets:
-            self.gh_panel.hint.set_text("This release has no ready-made downloads, only source code.")
+        best = next((a for a in rel.assets if a.recommended), None)
+        if best:
+            self._set_main_action(f"Install {rel.tag if rel.tag != 'HEAD' else ''}".strip(),
+                                  f"{best.name}" + (f"  ·  {archive.human_size(best.size)}" if best.size else ""),
+                                  lambda: self.download_and_install(best, meta))
+        elif source:
+            self._set_main_action("Build from Source", "No Linux download – builds it for you",
+                                  lambda: self.build_from_source(source, meta))
+            self.gh_panel.hint.set_text("No ready-made Linux download in this version – "
+                                        "Interstellar can build it from source.")
+        else:
+            self._set_main_action("No Linux download", "", None)
+
+    def _set_main_action(self, text: str, note: str, action: Optional[Callable]) -> None:
+        self.gh_install_btn.text_label.set_text(text)
+        self.gh_install_note.set_text(note)
+        self.gh_action = action
+        self.gh_install_btn.set_sensitive(action is not None and not self.busy)
+
+    def _gh_main_action(self) -> None:
+        if self.gh_action and not self.busy:
+            self.gh_action()
+
+    # ------------------------------------------------------------------ build from source
+
+    def build_from_source(self, asset: net.Asset, meta: dict) -> None:
+        name = meta.get("name") or "app"
+        if not self.ask(f"Build {name} from source?",
+                        f"{name} doesn't offer a ready-made download for Linux, so Interstellar will "
+                        "download its source code and build it on your computer. This usually takes "
+                        "a few minutes, and any missing build tools can be installed for you.",
+                        "Build & Install"):
+            return
+        self.log_toggle.set_active(True)
+        fname = f"{installer.slugify(name)}-{installer.slugify(meta.get('version', 'src'))}-source.tar.gz"
+        src_asset = net.Asset(fname, asset.url, asset.size)
+        self._download(src_asset, paths.download_dir(), lambda p: self._prepare_build(p, meta))
+
+    def _prepare_build(self, src: Path, meta: dict) -> None:
+        self.set_busy(True, "Looking at the source code…")
+
+        def inspected(result):
+            recipe, missing = result
+            self.set_busy(False, "")
+            if recipe is None:
+                self.fail(installer.InstallError(
+                    "Interstellar couldn't work out how to build this project automatically. "
+                    "Use “Download Only” on the source code and follow the project's README."),
+                    "Can't build this project")
+                return
+            self.log(f"Build system: {recipe.label}")
+            if missing:
+                pkgs = builder.packages_for(missing)
+                if not pkgs:
+                    self.fail(installer.InstallError("These build tools are needed: " + ", ".join(missing)),
+                              "Missing build tools")
+                    return
+                if not self.ask("Install build tools?",
+                                f"Building this {recipe.label} needs: {', '.join(missing)}.\n\n"
+                                f"Interstellar will install these packages: {' '.join(pkgs)}\n"
+                                "You'll be asked for your password.", "Install Tools"):
+                    return
+                self._run_then(lambda: builder.install_packages(pkgs, self.bg_log),
+                               "Installing build tools…", lambda _: self._build(src, meta))
+                return
+            self._build(src, meta)
+
+        in_background(lambda: builder.inspect(src), inspected,
+                      lambda e: self.fail(e, "Could not read the source code"))
+
+    def _run_then(self, work: Callable, message: str, then: Callable) -> None:
+        self.set_busy(True, message)
+        self.set_progress(None, message)
+        self._pulse_while_busy()
+
+        def done(result):
+            self.set_busy(False, "")
+            then(result)
+
+        in_background(work, done, lambda e: self.fail(e, "Something went wrong"))
+
+    def _build(self, src: Path, meta: dict, attempt: int = 1) -> None:
+        name = meta.get("name") or "app"
+        self.set_busy(True, f"Building {name}… (this can take a few minutes)", cancellable=True)
+        self.set_progress(None, "Building…")
+        self._pulse_while_busy()
+        cancel = self.cancel_event
+
+        def failed(exc):
+            if isinstance(exc, builder.BuildFailed) and exc.missing and attempt < 3:
+                self.set_busy(True, "Looking up missing libraries…")
+                pkgs_holder = {}
+
+                def find():
+                    pkgs_holder["p"] = builder.dev_packages_for(exc.missing)
+                    return pkgs_holder["p"]
+
+                def found(pkgs):
+                    self.set_busy(False, "Build needs more libraries")
+                    if pkgs and self.ask("Install missing libraries?",
+                                         f"The build needs these libraries: {', '.join(exc.missing)}.\n\n"
+                                         f"Install {' '.join(pkgs)} and try again? You'll be asked "
+                                         "for your password.", "Install & Retry"):
+                        self._run_then(lambda: builder.install_packages(pkgs, self.bg_log),
+                                       "Installing libraries…",
+                                       lambda _: self._build(src, meta, attempt + 1))
+                    elif not pkgs:
+                        self.fail(exc, "Build failed")
+
+                in_background(find, found, lambda e: self.fail(exc, "Build failed"))
+                return
+            self.fail(exc, "Build failed")
+
+        in_background(lambda: builder.build_and_install(src, name, meta.get("source", ""),
+                                                        meta.get("version", ""), self.bg_log, cancel),
+                      self._installed_ok, failed)
 
     def web_search(self, text: Optional[str] = None) -> None:
         if text is not None:
             self.web_entry.set_text(text)
         raw = self.web_entry.get_text()
-        if net.parse_github(raw) and "github.com" in raw and "/releases/download/" not in raw:
+        if net.parse_github(raw) and "github.com" in raw:
             self.github_search(raw)
             return
         try:
@@ -1185,7 +1527,7 @@ class MainWindow(Gtk.ApplicationWindow):
         text.pack_start(title, False, False, 0)
         kind = {"appimage": "AppImage", "archive": "App folder", "deb": "Debian package",
                 "rpm": "RPM package", "flatpak": "Flatpak", "snap": "Snap",
-                "pacman": "Arch package", "binary": "Program"}.get(rec.get("kind"), rec.get("kind", ""))
+                "pacman": "Arch package", "binary": "Program", "source": "Built from source"}.get(rec.get("kind"), rec.get("kind", ""))
         text.pack_start(label(f"{kind}  ·  installed {rec.get('installed_at', '')}", "row-sub"), False, False, 0)
         if rec.get("source"):
             text.pack_start(label(rec["source"], "row-sub", "faint", ellipsize=True), False, False, 0)
@@ -1351,11 +1693,19 @@ class MainWindow(Gtk.ApplicationWindow):
                     GLib.idle_add(self.set_progress, d / t if t else None, prefix + text)
 
                 try:
+                    from_source = upd.asset.name.startswith("Source code")
+                    fname = f"{rec['slug']}-{installer.slugify(upd.latest)}-source.tar.gz" \
+                        if from_source else upd.asset.name
                     path = net.download(upd.asset.url, paths.download_dir(), progress, cancel,
-                                        filename=upd.asset.name)
-                    GLib.idle_add(self.set_progress, None, prefix + "installing…")
-                    installer.install(path, self.bg_log, name=rec["name"],
-                                      source=rec.get("source", ""), version=upd.latest)
+                                        filename=fname)
+                    if from_source:
+                        GLib.idle_add(self.set_progress, None, prefix + "building…")
+                        builder.build_and_install(path, rec["name"], rec.get("source", ""),
+                                                  upd.latest, self.bg_log, cancel)
+                    else:
+                        GLib.idle_add(self.set_progress, None, prefix + "installing…")
+                        installer.install(path, self.bg_log, name=rec["name"],
+                                          source=rec.get("source", ""), version=upd.latest)
                     done_ids.append(upd.record_id)
                 except net.Cancelled:
                     raise
@@ -1429,6 +1779,11 @@ class MainWindow(Gtk.ApplicationWindow):
         in_background(lambda: selfupdate.apply(self.bg_log, sha), done,
                       lambda e: self.fail(e, "Could not update Interstellar"))
 
+    def _save_token(self) -> None:
+        token = self.token_entry.get_text().strip()
+        updates.save_state(github_token=token)
+        self.toast("GitHub token saved" if token else "GitHub token removed")
+
     def _on_integration_toggled(self, sw: Gtk.Switch, _p) -> None:
         try:
             if sw.get_active():
@@ -1493,7 +1848,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.open_path(Path(Gio.File.new_for_uri(target).get_path()), install)
         elif target.startswith(("http://", "https://")) or \
                 (net.parse_github(target) and not Path(target).exists()):
-            if net.parse_github(target) and "/releases/download/" not in target:
+            if net.parse_github(target) and ("github.com" in target or not target.startswith("http")):
                 self.github_search(target)
             else:
                 self.web_search(target)
